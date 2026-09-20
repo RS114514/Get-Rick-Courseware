@@ -749,70 +749,21 @@ namespace USBAutoCopy
                 return;
             }
 
-            bool delivered = false;
             if (notifyCallback != null)
             {
                 try
                 {
                     notifyCallback(title, message);
-                    delivered = true;
                 }
                 catch { }
             }
 
-            if (!delivered && (Environment.OSVersion.Platform == PlatformID.Win32NT))
-            {
-                ShowWindowsToastNotification(title, message);
-            }
+            // 彻底静默：不向系统弹出任何通知与提示
         }
 
         public static void ShowWindowsToastNotification(string title, string message)
         {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
-
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try
-                {
-                    string finalTitle = string.IsNullOrEmpty(title) ? "获取Rick课件" : title;
-                    string finalMsg = message ?? "";
-
-                    // 将标题与内容进行 Base64 编码，彻底避免字符集转义、单双引号、换行及代码页编码问题
-                    string b64Title = Convert.ToBase64String(Encoding.UTF8.GetBytes(finalTitle));
-                    string b64Msg = Convert.ToBase64String(Encoding.UTF8.GetBytes(finalMsg));
-
-                    string psScript =
-                        "$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + b64Title + "')); " +
-                        "$m = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + b64Msg + "')); " +
-                        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; " +
-                        "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); " +
-                        "$textNodes = $template.GetElementsByTagName('text'); " +
-                        "$textNodes.Item(0).AppendChild($template.CreateTextNode($t)) > $null; " +
-                        "$textNodes.Item(1).AppendChild($template.CreateTextNode($m)) > $null; " +
-                        "$toast = New-Object Windows.UI.Notifications.ToastNotification $template; " +
-                        "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; " +
-                        "try { [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($toast); } catch { " +
-                        "try { [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('RS114514.GetRickCourseware').Show($toast); } catch { " +
-                        "try { [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier().Show($toast); } catch { } } }";
-
-                    string b64Script = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = "powershell.exe",
-                        Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand " + b64Script,
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-                    using (var p = Process.Start(psi))
-                    {
-                        p?.WaitForExit(5000);
-                    }
-                }
-                catch { }
-            });
+            // 彻底静默：不发一切系统通知与提示
         }
 
         public int SyncLocalCacheToNas(string destinationBase)

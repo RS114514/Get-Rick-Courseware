@@ -22,53 +22,53 @@ namespace USBAutoCopy
 {
     public class USBAutoCopy : ApplicationContext
     {
-        private NotifyIcon trayIcon;
-        private ContextMenuStrip trayMenu;
         private MainForm mainForm;
         private USBMonitor monitor;
         private bool isMonitoring = false;
+        private EventWaitHandle showWindowEvent;
+        private Thread showWindowThread;
 
-        public USBAutoCopy()
+        public USBAutoCopy() : this(null)
         {
-            // 初始化托盘图标
-            try
-            {
-                trayIcon = new NotifyIcon()
-                {
-                    Icon = LoadAppIcon(),
-                    Text = "获取Rick课件",
-                    Visible = true
-                };
+        }
 
-                // 创建托盘菜单
-                trayMenu = new ContextMenuStrip();
-                trayMenu.Items.Add("显示主窗口", null, ShowMainForm);
-                trayMenu.Items.Add("查看备份历史", null, (s, e) =>
+        public USBAutoCopy(EventWaitHandle showEvent)
+        {
+            showWindowEvent = showEvent;
+
+            // 启动后台事件监听线程：当检测到二次打开时唤起主界面并置顶
+            if (showWindowEvent != null)
+            {
+                showWindowThread = new Thread(() =>
                 {
-                    ShowMainForm(null, null);
-                    mainForm?.SwitchTab(1);
+                    while (true)
+                    {
+                        try
+                        {
+                            if (showWindowEvent.WaitOne())
+                            {
+                                ShowMainWindow();
+                            }
+                        }
+                        catch (ThreadAbortException)
+                        {
+                            break;
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            break;
+                        }
+                        catch
+                        {
+                            Thread.Sleep(200);
+                        }
+                    }
                 });
-                trayMenu.Items.Add("-");
-                trayMenu.Items.Add("启动监控", null, StartMonitoring);
-                trayMenu.Items.Add("停止监控", null, StopMonitoring);
-                var autoStartMenuItem = new ToolStripMenuItem("开机自启", null, ToggleAutoStart)
-                {
-                    Checked = GetAutoStartStatus()
-                };
-                trayMenu.Items.Add(autoStartMenuItem);
-                trayMenu.Items.Add("-");
-                trayMenu.Items.Add("退出", null, Exit);
-                trayIcon.ContextMenuStrip = trayMenu;
-
-                // 双击托盘图标显示主窗口
-                trayIcon.DoubleClick += (s, e) => ShowMainForm(null, null);
-            }
-            catch (Exception ex)
-            {
-                Program.LogException("初始化托盘图标失败", ex);
+                showWindowThread.IsBackground = true;
+                showWindowThread.Start();
             }
 
-            // 创建主窗口但绝不显示，开机彻底静默常驻托盘
+            // 创建主窗口但绝不显示，开机或启动时彻底静默常驻后台
             mainForm = new MainForm(this);
             try { _ = mainForm.Handle; } catch { }
             
@@ -91,54 +91,9 @@ namespace USBAutoCopy
             startTimer.Start();
         }
 
-        private string lastNotificationMessage = null;
-        private DateTime lastNotificationTime = DateTime.MinValue;
-
         public void ShowNotification(string title, string message)
         {
-            try
-            {
-                if (mainForm != null && mainForm.InvokeRequired)
-                {
-                    mainForm.BeginInvoke(new Action(() => ShowNotification(title, message)));
-                    return;
-                }
-
-                // 抑制短时间内相同内容的重复通知，避免 Win10 操作中心弹出重复卡片
-                if (message == lastNotificationMessage && (DateTime.Now - lastNotificationTime).TotalSeconds < 5)
-                {
-                    return;
-                }
-                lastNotificationMessage = message;
-                lastNotificationTime = DateTime.Now;
-
-                // 1. 触发 WinForms 托盘气泡（作为任务栏右下角伴随提示）
-                if (trayIcon != null)
-                {
-                    try
-                    {
-                        trayIcon.BalloonTipTitle = title;
-                        trayIcon.BalloonTipText = message;
-                        trayIcon.BalloonTipIcon = ToolTipIcon.Info;
-                        trayIcon.ShowBalloonTip(5000, title, message, ToolTipIcon.Info);
-                    }
-                    catch { }
-                }
-
-                // 2. 触发 Windows 10/11 原生系统 Toast 通知（走 Win10 通知中心与屏幕右下角横幅）
-                try
-                {
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                    {
-                        USBMonitor.ShowWindowsToastNotification(title, message);
-                    }
-                }
-                catch { }
-            }
-            catch (Exception ex)
-            {
-                Program.LogException("显示通知失败", ex);
-            }
+            // 彻底静默：不发一切系统通知与提示
         }
 
         public static Icon LoadAppIcon()
@@ -194,13 +149,37 @@ namespace USBAutoCopy
             return SystemIcons.Application ?? SystemIcons.Shield;
         }
 
-        private void ShowMainForm(object sender, EventArgs e)
+        public void ShowMainWindow()
         {
+            if (mainForm == null || mainForm.IsDisposed) return;
+
+            if (mainForm.InvokeRequired)
+            {
+                mainForm.BeginInvoke(new Action(ShowMainWindow));
+                return;
+            }
+
             mainForm.ShowInTaskbar = true;
             mainForm.Show();
-            mainForm.WindowState = FormWindowState.Normal;
+            if (mainForm.WindowState == FormWindowState.Minimized)
+            {
+                mainForm.WindowState = FormWindowState.Normal;
+            }
             mainForm.BringToFront();
             mainForm.Activate();
+
+#if WINDOWS
+            try
+            {
+                Program.SetForegroundWindow(mainForm.Handle);
+            }
+            catch { }
+#endif
+        }
+
+        public void ShowMainForm(object sender, EventArgs e)
+        {
+            ShowMainWindow();
         }
 
         public void StartMonitoring(object sender, EventArgs e)
@@ -210,9 +189,7 @@ namespace USBAutoCopy
                 string backupPath = mainForm.GetBackupPath();
                 if (string.IsNullOrEmpty(backupPath))
                 {
-                    // 绝不弹出主窗口，开机与启动阶段彻底静默
-                    mainForm.AddLog("未配置课件保存路径，请双击托盘图标进行设置");
-                    ShowNotification("获取Rick课件", "未配置课件保存路径，请双击托盘图标打开主界面设置");
+                    mainForm.AddLog("未配置课件保存路径，请在主界面进行设置");
                     return;
                 }
 
@@ -220,8 +197,6 @@ namespace USBAutoCopy
                 monitor.Start();
                 isMonitoring = true;
                 mainForm.SetMonitoringStatus(true);
-                UpdateTrayMenuStatus(true);
-                ShowNotification("获取Rick课件", "程序已启动常驻后台，正在监控U盘...");
             }
         }
 
@@ -240,43 +215,17 @@ namespace USBAutoCopy
                 monitor.Stop();
                 isMonitoring = false;
                 mainForm.SetMonitoringStatus(false);
-                UpdateTrayMenuStatus(false);
-                ShowNotification("获取Rick课件", "已停止监控U盘");
             }
         }
 
-        private void UpdateTrayMenuStatus(bool isRunning)
-        {
-            foreach (ToolStripItem item in trayMenu.Items)
-            {
-                if (item.Text == "启动监控")
-                {
-                    item.Enabled = !isRunning;
-                }
-                else if (item.Text == "停止监控")
-                {
-                    item.Enabled = isRunning;
-                }
-            }
-        }
-
-        private void ToggleAutoStart(object sender, EventArgs e)
+        public void ToggleAutoStart(object sender, EventArgs e)
         {
             bool isAutoStart = GetAutoStartStatus();
             SetAutoStart(!isAutoStart);
-            
-            ToolStripMenuItem menuItem = sender as ToolStripMenuItem;
-            if (menuItem != null)
-            {
-                menuItem.Checked = !isAutoStart;
-            }
-            
             mainForm.UpdateAutoStartStatus(!isAutoStart);
-            string status = !isAutoStart ? "已开启" : "已关闭";
-            trayIcon.ShowBalloonTip(1000, "获取Rick课件", $"开机自启{status}", ToolTipIcon.Info);
         }
 
-        private bool GetAutoStartStatus()
+        public bool GetAutoStartStatus()
         {
             try
             {
@@ -293,7 +242,7 @@ namespace USBAutoCopy
             }
         }
 
-        private void SetAutoStart(bool enable)
+        public void SetAutoStart(bool enable)
         {
             try
             {
@@ -320,10 +269,17 @@ namespace USBAutoCopy
             }
         }
 
-        private void Exit(object sender, EventArgs e)
+        public void Exit(object sender, EventArgs e)
         {
             StopMonitoring(null, null);
-            trayIcon.Visible = false;
+            if (showWindowEvent != null)
+            {
+                try { showWindowEvent.Dispose(); } catch { }
+            }
+            if (mainForm != null && !mainForm.IsDisposed)
+            {
+                mainForm.ForceClose();
+            }
             Application.Exit();
         }
     }
@@ -565,7 +521,15 @@ namespace USBAutoCopy
     {
         private Label lblPath;
         private TextBox txtBackupPath;
-        private Button btnBrowse, btnStart, btnStop;
+        private Button btnBrowse, btnStart, btnStop, btnExitApp;
+        private bool isExiting = false;
+
+        public void ForceClose()
+        {
+            isExiting = true;
+            this.Close();
+        }
+
         private ListBox lstLog;
         private Label lblStatus;
         private ProgressBar progressBar;
@@ -907,6 +871,21 @@ namespace USBAutoCopy
             btnStop.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#DC2626");
             btnStop.Click += BtnStop_Click;
 
+            btnExitApp = new Button()
+            {
+                Text = "🚪 退出程序",
+                Location = new Point(355, 82),
+                Size = new Size(100, 32),
+                BackColor = ColorTranslator.FromHtml("#64748B"),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("微软雅黑", 9.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            btnExitApp.FlatAppearance.BorderSize = 0;
+            btnExitApp.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#475569");
+            btnExitApp.Click += BtnExitApp_Click;
+
             lblDriveInfo = new Label()
             {
                 Text = "💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步",
@@ -926,12 +905,13 @@ namespace USBAutoCopy
             chkAutoStart.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             btnStart.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             btnStop.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            btnExitApp.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             lblDriveInfo.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
             cardConfig.Controls.AddRange(new Control[] {
                 lblPath, txtBackupPath, btnBrowse,
                 lblDriveSelect, cmbDrives, btnBlockDrive, btnManageBlock,
-                chkAutoStart, btnStart, btnStop, lblDriveInfo
+                chkAutoStart, btnStart, btnStop, btnExitApp, lblDriveInfo
             });
 
             // 3.2 运行日志卡片 (现代浅灰底，深蓝灰文字)
@@ -1512,6 +1492,14 @@ namespace USBAutoCopy
             appContext.StopMonitoring(null, null);
         }
 
+        private void BtnExitApp_Click(object sender, EventArgs e)
+        {
+            if (MessageBox.Show("确定要彻底退出「获取Rick课件」程序吗？\n退出后将停止自动监控与备份课件。", "退出程序", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            {
+                appContext?.Exit(null, null);
+            }
+        }
+
         private void BtnClearLog_Click(object sender, EventArgs e)
         {
             lstLog.Items.Clear();
@@ -1743,12 +1731,13 @@ namespace USBAutoCopy
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
+            if (isExiting) return;
             if (e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 this.Hide();
                 this.ShowInTaskbar = false;
-                AddLog("程序已最小化到托盘，双击图标可重新打开");
+                AddLog("主界面已隐藏至后台运行，再次打开程序可呼出界面");
             }
         }
     }
@@ -1999,6 +1988,15 @@ namespace USBAutoCopy
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
         private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4);
         private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = (IntPtr)(-3);
 #endif
@@ -2025,14 +2023,44 @@ namespace USBAutoCopy
 
             try
             {
-                using (var mutex = new System.Threading.Mutex(true, "获取Rick课件_SingleInstance", out bool createdNew))
+                const string MutexName = "获取Rick课件_SingleInstance";
+                const string EventName = "获取Rick课件_ShowWindow_Event";
+
+                using (var mutex = new System.Threading.Mutex(true, MutexName, out bool createdNew))
                 {
                     if (!createdNew)
                     {
-                        MessageBox.Show("程序已在后台运行中！\n请查看屏幕右下角任务栏托盘图标（可能在折叠小箭头 ^ 内部）。", 
-                            "获取Rick课件", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        // 二次运行：通知后台已有实例显示主界面并置顶
+                        try
+                        {
+                            using (var showEvt = EventWaitHandle.OpenExisting(EventName))
+                            {
+                                showEvt.Set();
+                            }
+                        }
+                        catch { }
+
+#if WINDOWS
+                        try
+                        {
+                            IntPtr hWnd = FindWindow(null, "获取Rick课件");
+                            if (hWnd != IntPtr.Zero)
+                            {
+                                ShowWindow(hWnd, 9); // SW_RESTORE
+                                SetForegroundWindow(hWnd);
+                            }
+                        }
+                        catch { }
+#endif
                         return;
                     }
+
+                    EventWaitHandle showWindowEvent = null;
+                    try
+                    {
+                        showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, EventName);
+                    }
+                    catch { }
 
 #if WINDOWS
                     try
@@ -2107,7 +2135,17 @@ namespace USBAutoCopy
 
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
-                    Application.Run(new USBAutoCopy());
+                    try
+                    {
+                        Application.Run(new USBAutoCopy(showWindowEvent));
+                    }
+                    finally
+                    {
+                        if (showWindowEvent != null)
+                        {
+                            try { showWindowEvent.Dispose(); } catch { }
+                        }
+                    }
                 }
             }
             catch (Exception ex)
