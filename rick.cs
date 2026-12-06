@@ -193,7 +193,10 @@ namespace USBAutoCopy
                     return;
                 }
 
-                monitor = new USBMonitor(backupPath, mainForm.AddLog, ShowNotification);
+                string targetFilter = Properties.Settings.Default.OnlyTargetDevice 
+                    ? Properties.Settings.Default.TargetDeviceFilter 
+                    : null;
+                monitor = new USBMonitor(backupPath, mainForm.AddLog, ShowNotification, targetFilter);
                 monitor.Start();
                 isMonitoring = true;
                 mainForm.SetMonitoringStatus(true);
@@ -586,7 +589,8 @@ namespace USBAutoCopy
 
         private void InitializeComponent()
         {
-            this.Text = "获取Rick课件";
+            bool isRick = Properties.Settings.IS_RICK_EDITION;
+            this.Text = isRick ? "获取Rick课件 - Rick专版" : "获取Rick课件";
             this.ClientSize = new Size(680, 630);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormClosing += MainForm_FormClosing;
@@ -627,18 +631,20 @@ namespace USBAutoCopy
 
             lblAppTitle = new Label()
             {
-                Text = "获取Rick课件",
+                Text = isRick ? "获取Rick课件 (Rick专版)" : "获取Rick课件",
                 Location = new Point(60, 12),
-                Size = new Size(180, 22),
+                Size = new Size(isRick ? 240 : 180, 22),
                 Font = new Font("微软雅黑", 12f, FontStyle.Bold),
                 ForeColor = ColorTranslator.FromHtml("#0F172A")
             };
 
             lblAppSubtitle = new Label()
             {
-                Text = "春晖中学课件智能备份与同步系统 v3.0",
+                Text = isRick 
+                    ? "春晖中学课件智能备份与同步系统 v3.0 [仅读取Rick专属U盘]" 
+                    : "春晖中学课件智能备份与同步系统 v3.0",
                 Location = new Point(60, 36),
-                Size = new Size(280, 18),
+                Size = new Size(isRick ? 380 : 280, 18),
                 Font = new Font("微软雅黑", 8.5f, FontStyle.Regular),
                 ForeColor = ColorTranslator.FromHtml("#64748B")
             };
@@ -888,7 +894,9 @@ namespace USBAutoCopy
 
             lblDriveInfo = new Label()
             {
-                Text = "💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步",
+                Text = isRick 
+                    ? "💡 Rick专版：仅自动读取 Rick 的 U 盘，其他 U 盘自动忽略" 
+                    : "💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步",
                 Location = new Point(16, 124),
                 Size = new Size(612, 18),
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
@@ -1341,7 +1349,7 @@ namespace USBAutoCopy
                 throw new DirectoryNotFoundException($"目标文件夹当前不存在或网络不可达：\n{path}");
             }
 
-            string safeTarget = target.TrimEnd('\\', '/');
+            string safeTarget = target.TrimEnd(new char[] { '\\', '/' });
             if (safeTarget.Length == 2 && safeTarget[1] == ':')
             {
                 safeTarget += "\\";
@@ -1521,7 +1529,18 @@ namespace USBAutoCopy
                         string label = string.IsNullOrEmpty(d.VolumeLabel) ? "未命名U盘" : d.VolumeLabel;
                         string uniqueId = USBMonitor.GetDriveUniqueId(drivePath);
                         bool isBlocked = blocked.Contains(uniqueId);
-                        string display = isBlocked ? $"{drivePath} - {label} [已屏蔽]" : $"{drivePath} - {label}";
+                        string filter = Properties.Settings.Default.OnlyTargetDevice ? Properties.Settings.Default.TargetDeviceFilter : null;
+                        string tag = "";
+                        if (isBlocked)
+                        {
+                            tag = " [已屏蔽]";
+                        }
+                        else if (!string.IsNullOrEmpty(filter))
+                        {
+                            bool isTarget = USBMonitor.MatchesTargetDevice(drivePath, label, uniqueId, filter);
+                            tag = isTarget ? " [✨Rick专属]" : " [非专属设备]";
+                        }
+                        string display = $"{drivePath} - {label}{tag}";
                         _driveMap[display] = uniqueId;
                     }
                 }
@@ -1853,7 +1872,7 @@ namespace USBAutoCopy
             lstBlocked.Items.Clear();
             foreach (var item in Properties.Settings.Default.GetBlockedList())
             {
-                string display = item.Contains("|") ? item.Split('|')[0] + $"（序列号: {item.Split('|')[1]}）" : item;
+                string display = item.Contains("|") ? item.Split(new char[] { '|' })[0] + $"（序列号: {item.Split(new char[] { '|' })[1]}）" : item;
                 lstBlocked.Items.Add(new BlocklistItem(display, item));
             }
             if (lstBlocked.Items.Count == 0)

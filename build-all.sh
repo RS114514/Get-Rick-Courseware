@@ -25,7 +25,7 @@ else
 fi
 
 echo "========================================="
-echo "编译官方主版本 (Rick.exe) [编译器: $CSC_CMD]"
+echo "1. 编译官方普通主版本 (获取Rick课件.exe / Rick.exe) [编译器: $CSC_CMD]"
 echo "========================================="
 $CSC_CMD -target:winexe -platform:anycpu -out:publish-win/Rick.exe \
     -win32icon:app.ico -win32manifest:app.manifest \
@@ -34,6 +34,16 @@ $CSC_CMD -target:winexe -platform:anycpu -out:publish-win/Rick.exe \
     rick.cs USBMonitor.cs Settings.cs BackupHistory.cs
 
 cp -f "$SCRIPT_DIR/publish-win/Rick.exe" "$SCRIPT_DIR/publish-win/获取Rick课件.exe"
+
+echo ""
+echo "========================================="
+echo "2. 编译 Rick 专版 (Rick_专版.exe) [编译器: $CSC_CMD]"
+echo "========================================="
+$CSC_CMD -target:winexe -platform:anycpu -out:publish-win/Rick_专版.exe \
+    -win32icon:app.ico -win32manifest:app.manifest \
+    -r:System.Windows.Forms.dll -r:System.Drawing.dll -r:System.dll -r:System.Core.dll -r:System.Management.dll -r:System.Data.dll \
+    -d:WINDOWS -d:RICK_EDITION -optimize+ \
+    rick.cs USBMonitor.cs Settings.cs BackupHistory.cs
 
 echo ""
 echo "========================================="

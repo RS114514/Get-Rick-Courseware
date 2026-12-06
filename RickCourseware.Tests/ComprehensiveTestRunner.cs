@@ -773,6 +773,152 @@ namespace RickCourseware.Tests
                 }
             });
 
+            // 23. Rick 专属设备标识识别与多维匹配逻辑测试 (20260917_083900_E__.TemporaryI)
+            RunTest("USBMonitor_RickTargetDevice_MatchesTargetDevice", () =>
+            {
+                const string filter = "20260917_083900_E__.TemporaryI";
+
+                // 空/null 过滤器放行所有
+                Assert(USBMonitor.MatchesTargetDevice("D:\\", "任意盘", "id1", null), "null filter should match");
+                Assert(USBMonitor.MatchesTargetDevice("D:\\", "任意盘", "id1", ""), "empty filter should match");
+
+                // 直匹配 (路径/名称/ID包含完整过滤器)
+                Assert(USBMonitor.MatchesTargetDevice(@"X:\20260917_083900_E__.TemporaryI", "USB", "id", filter), "path contains filter");
+                Assert(USBMonitor.MatchesTargetDevice("G:\\", "20260917_083900_E__.TemporaryI", "id", filter), "name contains filter");
+                Assert(USBMonitor.MatchesTargetDevice("G:\\", "USB", "label|20260917_083900_E__.TemporaryI", filter), "id contains filter");
+
+                // 历史备份格式解析 (E盘 + .TemporaryItems / .TemporaryI)
+                Assert(USBMonitor.MatchesTargetDevice("E:\\", ".TemporaryItems", "id", filter), "drive E with .TemporaryItems name");
+                Assert(USBMonitor.MatchesTargetDevice("E:", ".TemporaryI", "id", filter), "drive E with .TemporaryI name");
+                Assert(USBMonitor.MatchesTargetDevice("E:\\", ".TemporaryItems.123", "id", filter), "drive E with .TemporaryItems prefix");
+
+                // 模拟物理根目录下存在 .TemporaryItems 文件夹
+                string tempDirWithSub = Path.Combine(Path.GetTempPath(), "RickTest_DriveE_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tempDirWithSub);
+                Directory.CreateDirectory(Path.Combine(tempDirWithSub, ".TemporaryItems"));
+                try
+                {
+                    Assert(USBMonitor.MatchesTargetDevice(tempDirWithSub, ".TemporaryItems", "id", filter), "mock drive E with subfolder");
+                }
+                finally
+                {
+                    try { Directory.Delete(tempDirWithSub, true); } catch { }
+                }
+
+                // 负向用例：其他非 Rick 设备（即使挂载在 E 盘且包含 .TemporaryItems）应严格被拒绝
+                Assert(!USBMonitor.MatchesTargetDevice("E:\\", "16GB", "Kingston|123456", filter), "reject other drive E named 16GB");
+                Assert(!USBMonitor.MatchesTargetDevice("E:\\", "工作资料盘", "Work|998877", filter), "reject drive E with other name");
+                Assert(!USBMonitor.MatchesTargetDevice("D:\\", "金士顿U盘", "Kingston|123456", filter), "reject other drive D");
+                Assert(!USBMonitor.MatchesTargetDevice("F:\\", ".TemporaryItems", "Other|112233", filter), "reject drive F with .TemporaryItems");
+                Assert(!USBMonitor.MatchesTargetDevice("C:\\", "系统盘", "Sys|000000", filter), "reject system drive C");
+                Assert(!USBMonitor.MatchesTargetDevice(tempDirWithSub, "16GB", "id", filter), "reject mock drive with .TemporaryItems when name is 16GB");
+            });
+
+            // 24. Rick 专版端到端筛选与备份执行测试
+            RunTest("USBMonitor_RickDedicatedEdition_EndToEndFiltering", () =>
+            {
+                string testRoot = Path.Combine(Path.GetTempPath(), "RickCompTest_" + Guid.NewGuid().ToString("N"));
+                string mockRickUsb = Path.Combine(testRoot, "20260917_083900_E__.TemporaryI");
+                string mockOtherUsb = Path.Combine(testRoot, "NormalWorkUSB");
+                string backupDir = Path.Combine(testRoot, "BackupTarget");
+                Directory.CreateDirectory(testRoot);
+                Directory.CreateDirectory(mockRickUsb);
+                Directory.CreateDirectory(mockOtherUsb);
+                Directory.CreateDirectory(backupDir);
+
+                File.WriteAllText(Path.Combine(mockRickUsb, "Rick课件1.pptx"), "课件重要内容");
+                File.WriteAllText(Path.Combine(mockOtherUsb, "私人文件.docx"), "非课件内容");
+
+                var logs = new List<string>();
+                var monitor = new USBMonitor(backupDir, (msg) => logs.Add(msg), null, "20260917_083900_E__.TemporaryI");
+
+                try
+                {
+                    // 1. 处理非专属 U 盘 -> 必须被跳过，不创建任何备份目录
+                    monitor.ProcessUSBAction(mockOtherUsb);
+                    AssertEqual(0, Directory.GetDirectories(backupDir).Length, "Non-Rick usb must not generate backup folder");
+                    Assert(logs.Exists(m => m.Contains("忽略非Rick专属U盘") || m.Contains("当前仅读取专属设备")), "Must log skip message");
+
+                    // 2. 处理 Rick 专属 U 盘 -> 必须正常完成备份
+                    monitor.ProcessUSBAction(mockRickUsb);
+                    string[] backedDirs = Directory.GetDirectories(backupDir);
+                    Assert(backedDirs.Length > 0, "Dedicated Rick usb must create backup folder");
+                    string backedFile = Path.Combine(backedDirs[0], "Rick课件1.pptx");
+                    Assert(File.Exists(backedFile), "Files in dedicated usb must be backed up");
+                    AssertEqual("课件重要内容", File.ReadAllText(backedFile), "File content must match");
+                }
+                finally
+                {
+                    try { Directory.Delete(testRoot, true); } catch { }
+                }
+            });
+
+            // 25. Rick 专版配置项读取与持久化测试
+            RunTest("Settings_RickTargetDeviceFilter_Persistence", () =>
+            {
+                var settings = Settings.Default;
+                AssertEqual("20260917_083900_E__.TemporaryI", settings.TargetDeviceFilter, "Default target device filter");
+                AssertEqual(Settings.IS_RICK_EDITION, settings.OnlyTargetDevice, "Default OnlyTargetDevice matches edition");
+
+                settings.OnlyTargetDevice = true;
+                Assert(settings.OnlyTargetDevice, "OnlyTargetDevice toggled to true");
+
+                string customFilter = "20260917_083900_E__.TemporaryItems";
+                settings.TargetDeviceFilter = customFilter;
+                AssertEqual(customFilter, settings.TargetDeviceFilter, "Custom target filter saved");
+
+                settings.TargetDeviceFilter = Settings.DEFAULT_RICK_TARGET_DEVICE;
+                settings.OnlyTargetDevice = Settings.IS_RICK_EDITION;
+                AssertEqual("20260917_083900_E__.TemporaryI", settings.TargetDeviceFilter, "Reset to default target filter");
+            });
+
+            // 26. Rick 专版多 U 盘根目录“09上课”特征识别与备份测试
+            RunTest("USBMonitor_RickMultiDrive_09ShangKe_Detection", () =>
+            {
+                const string filter = "20260917_083900_E__.TemporaryI";
+                string testRoot = Path.Combine(Path.GetTempPath(), "RickCompShangKe_" + Guid.NewGuid().ToString("N"));
+                string mockDriveA = Path.Combine(testRoot, "Drive_16GB_With09ShangKe");
+                string mockDriveB = Path.Combine(testRoot, "Drive_Other_NoShangKe");
+                string backupDir = Path.Combine(testRoot, "BackupTarget");
+
+                Directory.CreateDirectory(testRoot);
+                Directory.CreateDirectory(mockDriveA);
+                Directory.CreateDirectory(mockDriveB);
+                Directory.CreateDirectory(backupDir);
+
+                // 在 mockDriveA 下创建 "09上课" 文件夹，放入课件
+                string courseDir = Path.Combine(mockDriveA, "09上课");
+                Directory.CreateDirectory(courseDir);
+                File.WriteAllText(Path.Combine(courseDir, "高考物理复习.pptx"), "重点物理课件内容");
+                File.WriteAllText(Path.Combine(mockDriveB, "私人文件.docx"), "非课件内容");
+
+                try
+                {
+                    // 1. 静态检测断言
+                    Assert(USBMonitor.HasRickCoursewareFolder(mockDriveA), "有09上课目录必须识别为true");
+                    Assert(!USBMonitor.HasRickCoursewareFolder(mockDriveB), "无09上课目录必须为false");
+
+                    // 2. 匹配断言：即使卷名叫 16GB，只要根目录包含 09上课，即判定为 Rick 专属设备
+                    Assert(USBMonitor.MatchesTargetDevice(mockDriveA, "16GB", "Kingston|123456", filter), "with 09ShangKe folder matches");
+                    Assert(!USBMonitor.MatchesTargetDevice(mockDriveB, "16GB", "Kingston|999999", filter), "without 09ShangKe folder rejects");
+
+                    // 3. 端到端备份流程：对含有 09上课 的 U 盘执行备份
+                    var logs = new List<string>();
+                    var monitor = new USBMonitor(backupDir, (msg) => logs.Add(msg), null, filter);
+                    monitor.ProcessUSBAction(mockDriveA);
+
+                    string[] backedDirs = Directory.GetDirectories(backupDir);
+                    Assert(backedDirs.Length > 0, "含有09上课的U盘必须成功创建备份目录");
+                    string targetCourseDir = Path.Combine(backedDirs[0], "09上课");
+                    Assert(Directory.Exists(targetCourseDir), "09上课文件夹必须被完整复制");
+                    Assert(File.Exists(Path.Combine(targetCourseDir, "高考物理复习.pptx")), "课件文件必须被复制成功");
+                }
+                finally
+                {
+                    try { Directory.Delete(testRoot, true); } catch { }
+                }
+            });
+
             // 清理测试残留文件
             try
             {

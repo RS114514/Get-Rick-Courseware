@@ -820,6 +820,158 @@ namespace RickCourseware.Tests
                 }
             });
 
+            // 21. Rick 专属设备标识识别与多维匹配逻辑测试 (20260917_083900_E__.TemporaryI)
+            RunTest("USBMonitor.RickTargetDevice_MatchesTargetDevice", () =>
+            {
+                const string filter = "20260917_083900_E__.TemporaryI";
+
+                // 空/null 过滤器放行所有
+                TestAssert.True(USBMonitor.MatchesTargetDevice("D:\\", "任意盘", "id1", null));
+                TestAssert.True(USBMonitor.MatchesTargetDevice("D:\\", "任意盘", "id1", ""));
+
+                // 直匹配 (路径/名称/ID包含完整过滤器)
+                TestAssert.True(USBMonitor.MatchesTargetDevice(@"X:\20260917_083900_E__.TemporaryI", "USB", "id", filter));
+                TestAssert.True(USBMonitor.MatchesTargetDevice("G:\\", "20260917_083900_E__.TemporaryI", "id", filter));
+                TestAssert.True(USBMonitor.MatchesTargetDevice("G:\\", "USB", "label|20260917_083900_E__.TemporaryI", filter));
+
+                // 历史备份格式解析 (E盘 + .TemporaryItems / .TemporaryI)
+                TestAssert.True(USBMonitor.MatchesTargetDevice("E:\\", ".TemporaryItems", "id", filter));
+                TestAssert.True(USBMonitor.MatchesTargetDevice("E:", ".TemporaryI", "id", filter));
+                TestAssert.True(USBMonitor.MatchesTargetDevice("E:\\", ".TemporaryItems.123", "id", filter));
+
+                // 模拟物理根目录下存在 .TemporaryItems 文件夹
+                string tempDirWithSub = Path.Combine(Path.GetTempPath(), "RickTest_DriveE_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tempDirWithSub);
+                Directory.CreateDirectory(Path.Combine(tempDirWithSub, ".TemporaryItems"));
+                try
+                {
+                    // 模拟盘符为 E
+                    TestAssert.True(USBMonitor.MatchesTargetDevice(tempDirWithSub, ".TemporaryItems", "id", filter));
+                }
+                finally
+                {
+                    try { Directory.Delete(tempDirWithSub, true); } catch { }
+                }
+
+                // 负向用例：其他非 Rick 设备（即使挂载在 E 盘且包含 .TemporaryItems）应严格被拒绝
+                TestAssert.False(USBMonitor.MatchesTargetDevice("E:\\", "16GB", "Kingston|123456", filter));
+                TestAssert.False(USBMonitor.MatchesTargetDevice("E:\\", "工作资料盘", "Work|998877", filter));
+                TestAssert.False(USBMonitor.MatchesTargetDevice("D:\\", "金士顿U盘", "Kingston|123456", filter));
+                TestAssert.False(USBMonitor.MatchesTargetDevice("F:\\", ".TemporaryItems", "Other|112233", filter));
+                TestAssert.False(USBMonitor.MatchesTargetDevice("C:\\", "系统盘", "Sys|000000", filter));
+                TestAssert.False(USBMonitor.MatchesTargetDevice(tempDirWithSub, "16GB", "id", filter));
+            });
+
+            // 22. Rick 专版端到端筛选与备份执行测试
+            RunTest("USBMonitor.RickDedicatedEdition_EndToEndFiltering", () =>
+            {
+                string testRoot = Path.Combine(Path.GetTempPath(), "RickEditionTest_" + Guid.NewGuid().ToString("N"));
+                string mockRickUsb = Path.Combine(testRoot, "20260917_083900_E__.TemporaryI");
+                string mockOtherUsb = Path.Combine(testRoot, "NormalWorkUSB");
+                string backupDir = Path.Combine(testRoot, "BackupTarget");
+                Directory.CreateDirectory(testRoot);
+                Directory.CreateDirectory(mockRickUsb);
+                Directory.CreateDirectory(mockOtherUsb);
+                Directory.CreateDirectory(backupDir);
+
+                File.WriteAllText(Path.Combine(mockRickUsb, "Rick课件1.pptx"), "课件重要内容");
+                File.WriteAllText(Path.Combine(mockOtherUsb, "私人文件.docx"), "非课件内容");
+
+                var logs = new List<string>();
+                var monitor = new USBMonitor(backupDir, (msg) => logs.Add(msg), null, "20260917_083900_E__.TemporaryI");
+
+                try
+                {
+                    // 1. 处理非专属 U 盘 -> 必须被跳过，不创建任何备份目录
+                    monitor.ProcessUSBAction(mockOtherUsb);
+                    TestAssert.Equal(0, Directory.GetDirectories(backupDir).Length);
+                    TestAssert.Contains(logs, m => m.Contains("忽略非Rick专属U盘") || m.Contains("当前仅读取专属设备"));
+
+                    // 2. 处理 Rick 专属 U 盘 -> 必须正常完成备份
+                    monitor.ProcessUSBAction(mockRickUsb);
+                    string[] backedDirs = Directory.GetDirectories(backupDir);
+                    TestAssert.True(backedDirs.Length > 0, "专属U盘应当成功创建备份目录");
+                    string backedFile = Path.Combine(backedDirs[0], "Rick课件1.pptx");
+                    TestAssert.True(File.Exists(backedFile), "专属U盘中的课件文件必须被复制成功");
+                    TestAssert.Equal("课件重要内容", File.ReadAllText(backedFile));
+                }
+                finally
+                {
+                    try { Directory.Delete(testRoot, true); } catch { }
+                }
+            });
+
+            // 23. Rick 专版配置项读取与持久化测试
+            RunTest("Settings.RickTargetDeviceFilter_Persistence", () =>
+            {
+                var settings = Settings.Default;
+                // 验证默认专属设备为 20260917_083900_E__.TemporaryI 且专属模式与版本匹配（普通版默认false，专版默认true）
+                TestAssert.Equal("20260917_083900_E__.TemporaryI", settings.TargetDeviceFilter);
+                TestAssert.Equal(Settings.IS_RICK_EDITION, settings.OnlyTargetDevice);
+
+                // 模拟配置变更并保存
+                settings.OnlyTargetDevice = true;
+                TestAssert.True(settings.OnlyTargetDevice);
+
+                string customFilter = "20260917_083900_E__.TemporaryItems";
+                settings.TargetDeviceFilter = customFilter;
+                TestAssert.Equal(customFilter, settings.TargetDeviceFilter);
+
+                // 恢复默认
+                settings.TargetDeviceFilter = Settings.DEFAULT_RICK_TARGET_DEVICE;
+                settings.OnlyTargetDevice = Settings.IS_RICK_EDITION;
+                TestAssert.Equal("20260917_083900_E__.TemporaryI", settings.TargetDeviceFilter);
+            });
+
+            // 24. Rick 专版多 U 盘根目录“09上课”特征识别与备份测试
+            RunTest("USBMonitor.RickMultiDrive_09ShangKe_Detection", () =>
+            {
+                const string filter = "20260917_083900_E__.TemporaryI";
+                string testRoot = Path.Combine(Path.GetTempPath(), "RickShangKeTest_" + Guid.NewGuid().ToString("N"));
+                string mockDriveA = Path.Combine(testRoot, "Drive_16GB_With09ShangKe");
+                string mockDriveB = Path.Combine(testRoot, "Drive_Other_NoShangKe");
+                string backupDir = Path.Combine(testRoot, "BackupTarget");
+
+                Directory.CreateDirectory(testRoot);
+                Directory.CreateDirectory(mockDriveA);
+                Directory.CreateDirectory(mockDriveB);
+                Directory.CreateDirectory(backupDir);
+
+                // 在 mockDriveA 下创建 "09上课" 文件夹，放入课件
+                string courseDir = Path.Combine(mockDriveA, "09上课");
+                Directory.CreateDirectory(courseDir);
+                File.WriteAllText(Path.Combine(courseDir, "带电粒子运动.pptx"), "核心物理课件内容");
+                // mockDriveB 仅有普通文档，无 "09上课"
+                File.WriteAllText(Path.Combine(mockDriveB, "日常日记.txt"), "非课件内容");
+
+                try
+                {
+                    // 1. 静态检测断言
+                    TestAssert.True(USBMonitor.HasRickCoursewareFolder(mockDriveA), "有09上课目录必须识别为true");
+                    TestAssert.False(USBMonitor.HasRickCoursewareFolder(mockDriveB), "无09上课目录必须为false");
+
+                    // 2. 匹配断言：即使卷名叫 16GB，只要根目录包含 09上课，即判定为 Rick 专属设备
+                    TestAssert.True(USBMonitor.MatchesTargetDevice(mockDriveA, "16GB", "Kingston|123456", filter));
+                    // 没有 09上课 且卷名是 16GB 的盘必须拒绝
+                    TestAssert.False(USBMonitor.MatchesTargetDevice(mockDriveB, "16GB", "Kingston|999999", filter));
+
+                    // 3. 端到端备份流程：对含有 09上课 的 U 盘执行备份
+                    var logs = new List<string>();
+                    var monitor = new USBMonitor(backupDir, (msg) => logs.Add(msg), null, filter);
+                    monitor.ProcessUSBAction(mockDriveA);
+
+                    string[] backedDirs = Directory.GetDirectories(backupDir);
+                    TestAssert.True(backedDirs.Length > 0, "含有09上课的U盘必须成功创建备份目录");
+                    string targetCourseDir = Path.Combine(backedDirs[0], "09上课");
+                    TestAssert.True(Directory.Exists(targetCourseDir), "09上课文件夹必须被完整复制");
+                    TestAssert.True(File.Exists(Path.Combine(targetCourseDir, "带电粒子运动.pptx")), "课件文件必须被复制");
+                }
+                finally
+                {
+                    try { Directory.Delete(testRoot, true); } catch { }
+                }
+            });
+
             // 清理测试残留文件
             try
             {

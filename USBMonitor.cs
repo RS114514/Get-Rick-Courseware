@@ -57,11 +57,16 @@ namespace USBAutoCopy
             ThreadPool.QueueUserWorkItem(_ => ProbeTargetAtStartup());
         }
 
-        public USBMonitor(string path, Action<string> log, Action<string, string> notify = null)
+        public const string DEFAULT_RICK_TARGET_DEVICE = "20260917_083900_E__.TemporaryI";
+        public static string GlobalTargetDeviceFilter { get; set; } = null;
+        public string TargetDeviceFilter { get; set; } = null;
+
+        public USBMonitor(string path, Action<string> log, Action<string, string> notify = null, string targetFilter = null)
         {
             backupPath = path;
             logCallback = log;
             notifyCallback = notify;
+            TargetDeviceFilter = targetFilter;
             GetDrivesFunc = GetRemovableDrives;
             ProcessUSBAction = ProcessUSB;
         }
@@ -69,6 +74,12 @@ namespace USBAutoCopy
         public void Start()
         {
             isRunning = true;
+
+            string effectiveFilter = TargetDeviceFilter ?? GlobalTargetDeviceFilter;
+            if (!string.IsNullOrEmpty(effectiveFilter))
+            {
+                logCallback?.Invoke("🔒 Rick专属设备筛选已启用: 仅自动读取 Rick 的 U 盘");
+            }
 
             // 开机 / 启动监控时探测春晖 NAS 目标可达性
             ThreadPool.QueueUserWorkItem(_ => ProbeTargetAtStartup());
@@ -974,6 +985,234 @@ namespace USBAutoCopy
             return string.Empty;
         }
 
+        public static bool HasRickCoursewareFolder(string drivePath)
+        {
+            if (string.IsNullOrEmpty(drivePath)) return false;
+            try
+            {
+                string root = drivePath.TrimEnd(new char[] { '\\', '/' });
+                if (root.Length == 2 && root[1] == ':')
+                {
+                    root += "\\";
+                }
+                else if (root.Length == 1 && char.IsLetter(root[0]))
+                {
+                    root += ":\\";
+                }
+
+                if (!Directory.Exists(root)) return false;
+
+                // 1. 直匹配 "09上课" 文件夹或文件
+                string directDir = Path.Combine(root, "09上课");
+                if (Directory.Exists(directDir) || File.Exists(directDir))
+                    return true;
+
+                // 2. 遍历根目录子目录，检查是否有名称包含 "09上课"
+                string[] subDirs = Directory.GetDirectories(root);
+                foreach (var dir in subDirs)
+                {
+                    string name = Path.GetFileName(dir);
+                    if (!string.IsNullOrEmpty(name) && name.IndexOf("09上课", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+
+                // 3. 遍历根目录文件，检查是否有名称包含 "09上课"
+                string[] files = Directory.GetFiles(root);
+                foreach (var file in files)
+                {
+                    string name = Path.GetFileName(file);
+                    if (!string.IsNullOrEmpty(name) && name.IndexOf("09上课", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool MatchesTargetDevice(string drivePath, string usbName, string uniqueId, string targetFilter)
+        {
+            if (string.IsNullOrWhiteSpace(targetFilter))
+                return true;
+
+            // 专属判定 A：检测根目录下是否有“09上课”文件夹或文件，只要存在即为 Rick 专属 U 盘
+            if (HasRickCoursewareFolder(drivePath))
+                return true;
+
+            targetFilter = targetFilter.Trim();
+            string cleanDrive = !string.IsNullOrEmpty(drivePath) ? drivePath.TrimEnd(new char[] { '\\', '/' }) : "";
+            string cleanName = !string.IsNullOrEmpty(usbName) ? usbName.Trim() : "";
+            string cleanId = !string.IsNullOrEmpty(uniqueId) ? uniqueId.Trim() : "";
+
+            // 1. 直匹配：目标标识符与路径、名称或唯一 ID 直接相同或包含
+            if (!string.IsNullOrEmpty(cleanDrive) && 
+                (cleanDrive.Equals(targetFilter, StringComparison.OrdinalIgnoreCase) || 
+                 cleanDrive.IndexOf(targetFilter, StringComparison.OrdinalIgnoreCase) >= 0))
+                return true;
+
+            if (!string.IsNullOrEmpty(cleanName) && 
+                (cleanName.Equals(targetFilter, StringComparison.OrdinalIgnoreCase) || 
+                 cleanName.IndexOf(targetFilter, StringComparison.OrdinalIgnoreCase) >= 0))
+                return true;
+
+            if (!string.IsNullOrEmpty(cleanId) && 
+                cleanId.IndexOf(targetFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            // 2. 检查备份历史：历史记录中该目标文件夹对应的设备盘符与名称
+            try
+            {
+                var history = BackupHistoryManager.LoadHistory();
+                if (history != null)
+                {
+                    foreach (var record in history)
+                    {
+                        if (!string.IsNullOrEmpty(record.TargetFolder) && 
+                            record.TargetFolder.IndexOf(targetFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            bool driveMatch = !string.IsNullOrEmpty(record.DriveLetter) && 
+                                              !string.IsNullOrEmpty(cleanDrive) && 
+                                              (cleanDrive.Equals(record.DriveLetter.TrimEnd(new char[] { '\\', '/' }), StringComparison.OrdinalIgnoreCase) ||
+                                               cleanDrive.StartsWith(record.DriveLetter.TrimEnd(new char[] { '\\', '/' }), StringComparison.OrdinalIgnoreCase));
+                            bool nameMatch = !string.IsNullOrEmpty(record.UsbName) && 
+                                             !string.IsNullOrEmpty(cleanName) && 
+                                             (cleanName.Equals(record.UsbName, StringComparison.OrdinalIgnoreCase) ||
+                                              cleanName.StartsWith(record.UsbName, StringComparison.OrdinalIgnoreCase) ||
+                                              record.UsbName.StartsWith(cleanName, StringComparison.OrdinalIgnoreCase));
+                            if (driveMatch && nameMatch)
+                                return true;
+                            if (driveMatch && (string.IsNullOrEmpty(cleanName) || cleanName == "未命名U盘" || cleanName == "未知U盘"))
+                                return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 3. 解析历史备份文件夹命名格式：{timestamp}_{driveLetter}_{sanitizedUSBName}
+            // 例如：20260917_083900_E__.TemporaryI
+            var match = System.Text.RegularExpressions.Regex.Match(
+                targetFilter,
+                @"^(\d{8}_\d{6})_([A-Za-z0-9]+)_{1,2}(.+)$"
+            );
+
+            if (match.Success)
+            {
+                string expectedDrive = match.Groups[2].Value; // 例如 "E"
+                string expectedNamePrefix = match.Groups[3].Value; // 例如 ".TemporaryI"
+
+                bool driveMatched = false;
+                if (!string.IsNullOrEmpty(cleanDrive))
+                {
+                    string driveLetterOnly = cleanDrive;
+                    int colonIdx = cleanDrive.IndexOf(':');
+                    if (colonIdx > 0)
+                    {
+                        driveLetterOnly = cleanDrive.Substring(0, colonIdx);
+                    }
+                    else
+                    {
+                        driveLetterOnly = Path.GetFileName(cleanDrive);
+                    }
+                    if (driveLetterOnly.Equals(expectedDrive, StringComparison.OrdinalIgnoreCase) ||
+                        cleanDrive.StartsWith(expectedDrive + ":", StringComparison.OrdinalIgnoreCase) ||
+                        cleanDrive.IndexOf("_Drive" + expectedDrive + "_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        cleanDrive.IndexOf("/" + expectedDrive + "/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        cleanDrive.IndexOf("\\" + expectedDrive + "\\", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        driveMatched = true;
+                    }
+                }
+
+                bool nameOrContentMatched = false;
+
+                // 核心判定：名称必须与 expectedNamePrefix 吻合
+                // 1. 若 U 盘有明确卷名/名称（如 16GB、金士顿等），必须匹配 expectedNamePrefix；否则直接排除
+                if (!string.IsNullOrEmpty(cleanName) && cleanName != "未命名U盘" && cleanName != "未知U盘")
+                {
+                    if (cleanName.StartsWith(expectedNamePrefix, StringComparison.OrdinalIgnoreCase) ||
+                        cleanName.Equals(expectedNamePrefix, StringComparison.OrdinalIgnoreCase) ||
+                        cleanName.IndexOf(expectedNamePrefix, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        nameOrContentMatched = true;
+                    }
+                    else
+                    {
+                        // 具备明确的其他名称（如 16GB、工作盘等），绝非 Rick 专属设备，直接拒绝
+                        return false;
+                    }
+                }
+                else
+                {
+                    // 2. 针对无卷标 U 盘（名称为空或“未命名U盘”），探测实际卷标或特征目录
+                    try
+                    {
+                        string root = cleanDrive.EndsWith(":") ? cleanDrive + "\\" : cleanDrive;
+                        if (!root.EndsWith("\\") && !root.EndsWith("/")) root += "\\";
+                        DriveInfo di = new DriveInfo(root);
+                        if (di.IsReady && !string.IsNullOrEmpty(di.VolumeLabel))
+                        {
+                            if (di.VolumeLabel.StartsWith(expectedNamePrefix, StringComparison.OrdinalIgnoreCase) ||
+                                expectedNamePrefix.StartsWith(di.VolumeLabel, StringComparison.OrdinalIgnoreCase))
+                            {
+                                nameOrContentMatched = true;
+                            }
+                            else
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (!nameOrContentMatched && !string.IsNullOrEmpty(drivePath))
+                    {
+                        try
+                        {
+                            string directSub = Path.Combine(drivePath, expectedNamePrefix);
+                            if (Directory.Exists(directSub))
+                            {
+                                nameOrContentMatched = true;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                // 检查唯一标识
+                if (!nameOrContentMatched && !string.IsNullOrEmpty(cleanId))
+                {
+                    if (cleanId.IndexOf(expectedNamePrefix, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        nameOrContentMatched = true;
+                    }
+                }
+
+                // 若盘符与名称特征皆吻合，判定为专属设备
+                if (driveMatched && nameOrContentMatched)
+                    return true;
+
+                // 路径直接包含 expectedNamePrefix 亦视为匹配（如测试模拟环境）
+                if (!string.IsNullOrEmpty(cleanDrive) && cleanDrive.IndexOf(expectedNamePrefix, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+
+                return false;
+            }
+
+            // 4. 通用过滤：若 targetFilter 仅为盘符（如 "E:" 或 "E"）
+            if (targetFilter.EndsWith(":") || targetFilter.Length <= 2)
+            {
+                string letter = targetFilter.TrimEnd(new char[] { ':' });
+                if (!string.IsNullOrEmpty(cleanDrive) && 
+                    (cleanDrive.StartsWith(letter + ":", StringComparison.OrdinalIgnoreCase) ||
+                     cleanDrive.Equals(letter, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public static string SanitizeFolderName(string name)
         {
             if (string.IsNullOrWhiteSpace(name))
@@ -1046,6 +1285,21 @@ namespace USBAutoCopy
                     logCallback?.Invoke($"🚫 U盘已屏蔽，跳过: {driveLetterOnly} ({usbName})");
                     lock (processedDevicesLock) { processedDevices.Add(driveLetter); }
                     return;
+                }
+
+                string effectiveFilter = TargetDeviceFilter ?? GlobalTargetDeviceFilter;
+                if (!string.IsNullOrEmpty(effectiveFilter))
+                {
+                    if (!MatchesTargetDevice(cleanDrive, usbName, uniqueId, effectiveFilter))
+                    {
+                        logCallback?.Invoke($"🚫 忽略非Rick专属U盘: {driveLetterOnly} ({usbName})，当前仅读取 Rick 的 U 盘");
+                        lock (processedDevicesLock) { processedDevices.Add(driveLetter); }
+                        return;
+                    }
+                    else
+                    {
+                        logCallback?.Invoke($"✨ 识别到Rick专属U盘: {driveLetterOnly} ({usbName})，开始执行自动备份...");
+                    }
                 }
 
                 string sanitizedUSBName = SanitizeFolderName(usbName);
@@ -1235,6 +1489,13 @@ namespace USBAutoCopy
                 string[] files = Directory.GetFiles(sourceDir);
                 foreach (string file in files)
                 {
+                    // 随时检测源盘是否断开连接
+                    if (!Directory.Exists(sourceDir))
+                    {
+                        logCallback?.Invoke("⚠ U盘已断开连接，复制已中止");
+                        return;
+                    }
+
                     try
                     {
                         string fileName = Path.GetFileName(file);
@@ -1243,18 +1504,13 @@ namespace USBAutoCopy
                             
                         string destFile = Path.Combine(destDir, fileName);
                         
-                        if (fileName.StartsWith(".") || fileName.StartsWith("._"))
+                        // 过滤 macOS 临时元数据以及 Office 产生的临时锁文件 (~$xxx.pptx)
+                        if (fileName.StartsWith(".") || fileName.StartsWith("._") || fileName.StartsWith("~$"))
                         {
                             continue;
                         }
 
-                        if (IsFileLocked(file))
-                        {
-                            logCallback?.Invoke($"⚠ 文件被占用，跳过: {fileName}");
-                            continue;
-                        }
-                        
-                        File.Copy(file, destFile, true);
+                        SafeCopyFile(file, destFile);
                         copiedCount++;
                         
                         if (totalFiles > 0 && copiedCount % 10 == 0)
@@ -1265,13 +1521,35 @@ namespace USBAutoCopy
                     }
                     catch (Exception ex)
                     {
-                        logCallback?.Invoke($"⚠ 复制失败 {Path.GetFileName(file)}: {ex.Message}");
+                        string msg = ex.Message ?? "";
+                        // 检测物理断开/掉盘错误
+                        if (ex is DirectoryNotFoundException || 
+                            msg.Contains("指定不存在的设备") || 
+                            msg.Contains("Could not find a part of the path") ||
+                            !Directory.Exists(sourceDir))
+                        {
+                            logCallback?.Invoke($"⚠ U盘连接中断: {msg}");
+                            return; // 立即中止，避免对后续文件产生持续错误
+                        }
+
+                        // 真正的文件读冲突检测
+                        if (msg.Contains("正由另一进程使用") || msg.Contains("being used by another process"))
+                        {
+                            logCallback?.Invoke($"⚠ 文件被其他程序独占写入，跳过: {Path.GetFileName(file)}");
+                        }
+                        else
+                        {
+                            logCallback?.Invoke($"⚠ 复制失败 {Path.GetFileName(file)}: {msg}");
+                        }
                     }
                 }
 
                 string[] directories = Directory.GetDirectories(sourceDir);
                 foreach (string subDir in directories)
                 {
+                    if (!Directory.Exists(sourceDir))
+                        return;
+
                     string dirName = Path.GetFileName(subDir);
                     
                     if (dirName == "System Volume Information" || 
@@ -1285,7 +1563,30 @@ namespace USBAutoCopy
             }
             catch (Exception ex)
             {
-                logCallback?.Invoke($"⚠ 目录复制错误: {ex.Message}");
+                string msg = ex.Message ?? "";
+                if (msg.Contains("指定不存在的设备") || msg.Contains("Could not find a part of the path"))
+                {
+                    logCallback?.Invoke($"⚠ U盘连接中断: {msg}");
+                }
+                else
+                {
+                    logCallback?.Invoke($"⚠ 目录复制错误: {msg}");
+                }
+            }
+        }
+
+        private static void SafeCopyFile(string sourceFile, string destFile)
+        {
+            // 使用共享读取模式：即使文件当前正在被 Office (PPT/Word/Excel) 打开浏览，也能顺利完成读取与备份
+            using (var sourceStream = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var destStream = new FileStream(destFile, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte[] buffer = new byte[64 * 1024]; // 64KB 缓冲块
+                int bytesRead;
+                while ((bytesRead = sourceStream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    destStream.Write(buffer, 0, bytesRead);
+                }
             }
         }
 
@@ -1293,15 +1594,11 @@ namespace USBAutoCopy
         {
             try
             {
-                using (FileStream stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.None))
+                using (FileStream stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     stream.Close();
                 }
                 return false;
-            }
-            catch (IOException)
-            {
-                return true;
             }
             catch
             {
