@@ -18,7 +18,7 @@
             </Border>
             <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center" Spacing="2">
                 <TextBlock Text="获取Rick课件" FontSize="17" FontWeight="Bold" Foreground="#0F172A"/>
-                <TextBlock Name="TxtSubtitle" Text="春晖中学课件智能备份与同步系统 v3.0"
+                <TextBlock Name="TxtSubtitle" Text="春晖中学课件智能备份与同步系统 v3.1"
                            FontSize="11.5" Foreground="#64748B"/>
             </StackPanel>
             <Border Grid.Column="2" Name="StatusBadge" Classes="badge off" VerticalAlignment="Center">

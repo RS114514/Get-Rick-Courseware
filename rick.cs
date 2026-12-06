@@ -653,8 +653,8 @@ namespace USBAutoCopy
             lblAppSubtitle = new Label()
             {
                 Text = isRick 
-                    ? "春晖中学课件智能备份与同步系统 v3.0 [仅读取Rick专属U盘]" 
-                    : "春晖中学课件智能备份与同步系统 v3.0",
+                    ? "春晖中学课件智能备份与同步系统 v3.1 [仅读取Rick专属U盘]" 
+                    : "春晖中学课件智能备份与同步系统 v3.1",
                 Location = new Point(60, 36),
                 Size = new Size(isRick ? 380 : 280, 18),
                 Font = new Font("微软雅黑", 8.5f, FontStyle.Regular),
