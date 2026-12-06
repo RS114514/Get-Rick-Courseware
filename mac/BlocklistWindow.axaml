@@ -1,23 +1,31 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="USBAutoCopy.BlocklistWindow"
-        Title="屏蔽管理" Width="400" Height="340"
+        Title="屏蔽管理" Width="420" Height="360"
         WindowStartupLocation="CenterOwner"
-        CanResize="False">
-    
-    <Grid Margin="15" RowDefinitions="Auto,*,Auto">
-        <!-- Row 0: Header Label -->
-        <Label Grid.Row="0" Content="已屏蔽的 U 盘（选中后可解除屏蔽）:" Margin="0,0,0,10" FontWeight="Bold"/>
+        CanResize="False"
+        Background="#F6F8FB"
+        FontFamily="'PingFang SC', 'Microsoft YaHei', sans-serif">
 
-        <!-- Row 1: ListBox -->
-        <ListBox Grid.Row="1" Name="LstBlocked" Margin="0,0,0,15">
-            <!-- Populated dynamically -->
+    <Grid Margin="18" RowDefinitions="Auto,*,Auto">
+        <TextBlock Grid.Row="0" Text="已屏蔽的 U 盘（选中后可解除屏蔽）"
+                   FontWeight="SemiBold" Foreground="#334155" Margin="0,0,0,12"/>
+
+        <ListBox Grid.Row="1" Name="LstBlocked" Background="White"
+                 BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8"
+                 Margin="0,0,0,12">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <TextBlock Text="{Binding}" Margin="6,4"/>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
         </ListBox>
 
-        <!-- Row 2: Buttons -->
         <Grid Grid.Row="2" ColumnDefinitions="*,*">
-            <Button Grid.Column="0" Name="BtnRemove" Content="解除屏蔽" Background="LightGreen" Foreground="Black" Width="110" HorizontalContentAlignment="Center" Click="BtnRemove_Click"/>
-            <Button Grid.Column="1" Name="BtnClose" Content="关闭" Background="LightGray" Foreground="Black" Width="110" HorizontalContentAlignment="Center" Click="BtnClose_Click" HorizontalAlignment="Right"/>
+            <Button Grid.Column="0" Name="BtnRemove" Classes="primary" Content="解除屏蔽"
+                    HorizontalContentAlignment="Center" Margin="0,0,5,0" Click="BtnRemove_Click"/>
+            <Button Grid.Column="1" Name="BtnClose" Classes="ghost" Content="关闭"
+                    HorizontalContentAlignment="Center" Margin="5,0,0,0" Click="BtnClose_Click"/>
         </Grid>
     </Grid>
 </Window>

@@ -193,7 +193,10 @@ namespace USBAutoCopy
                     return;
                 }
 
-                monitor = new USBMonitor(backupPath, mainForm.AddLog, ShowNotification);
+                string targetFilter = Properties.Settings.Default.OnlyTargetDevice 
+                    ? Properties.Settings.Default.TargetDeviceFilter 
+                    : null;
+                monitor = new USBMonitor(backupPath, mainForm.AddLog, ShowNotification, targetFilter);
                 monitor.Start();
                 isMonitoring = true;
                 mainForm.SetMonitoringStatus(true);
@@ -576,17 +579,30 @@ namespace USBAutoCopy
         private int _sortColumn = -1;
         private bool _sortAsc = true;
 
+        // ---- 丝滑动画状态 ----
+        private System.Windows.Forms.Timer uiAnimTimer;
+        private System.Windows.Forms.Timer logScrollTimer;
+        private float _badgePulse = 0f;          // 状态徽章呼吸相位
+        private float _fadeOpacity = 1f;         // 视图切换淡入进度
+        private int _fadeTargetView = -1;        // 正在淡入的目标视图 (0 监控 / 1 历史)
+        private readonly Dictionary<Button, Color> _btnBaseBackColor = new Dictionary<Button, Color>();
+        private readonly Dictionary<Button, float> _btnHoverBlend = new Dictionary<Button, float>();
+        private const int LogScrollHoldMs = 2000;
+        private long _logScrollHoldUntilTicks = 0;
+
         public MainForm(USBAutoCopy context)
         {
             appContext = context;
             InitializeComponent();
             LoadSettings();
             LoadAutoStartStatus();
+            Load += (s, e) => InitAnimations();
         }
 
         private void InitializeComponent()
         {
-            this.Text = "获取Rick课件";
+            bool isRick = Properties.Settings.IS_RICK_EDITION;
+            this.Text = isRick ? "获取Rick课件 - Rick专版" : "获取Rick课件";
             this.ClientSize = new Size(680, 630);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormClosing += MainForm_FormClosing;
@@ -627,18 +643,20 @@ namespace USBAutoCopy
 
             lblAppTitle = new Label()
             {
-                Text = "获取Rick课件",
+                Text = isRick ? "获取Rick课件 (Rick专版)" : "获取Rick课件",
                 Location = new Point(60, 12),
-                Size = new Size(180, 22),
+                Size = new Size(isRick ? 240 : 180, 22),
                 Font = new Font("微软雅黑", 12f, FontStyle.Bold),
                 ForeColor = ColorTranslator.FromHtml("#0F172A")
             };
 
             lblAppSubtitle = new Label()
             {
-                Text = "春晖中学课件智能备份与同步系统 v3.0",
+                Text = isRick 
+                    ? "春晖中学课件智能备份与同步系统 v3.0 [仅读取Rick专属U盘]" 
+                    : "春晖中学课件智能备份与同步系统 v3.0",
                 Location = new Point(60, 36),
-                Size = new Size(280, 18),
+                Size = new Size(isRick ? 380 : 280, 18),
                 Font = new Font("微软雅黑", 8.5f, FontStyle.Regular),
                 ForeColor = ColorTranslator.FromHtml("#64748B")
             };
@@ -652,16 +670,23 @@ namespace USBAutoCopy
             };
             pnlStatusBadge.Paint += (s, pe) =>
             {
-                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                float scale = dpiScaler != null ? dpiScaler.CurrentScale : 1.0f;
-                int radius = (int)Math.Round(12 * scale);
-                var rect = new Rectangle(0, 0, pnlStatusBadge.Width - 1, pnlStatusBadge.Height - 1);
-                using (var path = DpiScaler.CreateRoundedRectanglePath(rect, radius))
-                using (var brush = new SolidBrush(_isMonitoringCurrently ? ColorTranslator.FromHtml("#DEF7EC") : ColorTranslator.FromHtml("#F1F5F9")))
-                using (var pen = new Pen(_isMonitoringCurrently ? ColorTranslator.FromHtml("#A7F3D0") : ColorTranslator.FromHtml("#CBD5E1"), 1))
+                if (_isMonitoringCurrently)
                 {
-                    pe.Graphics.FillPath(brush, path);
-                    pe.Graphics.DrawPath(pen, path);
+                    DrawBreathingBadge(pe);
+                }
+                else
+                {
+                    pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    float scale = dpiScaler != null ? dpiScaler.CurrentScale : 1.0f;
+                    int radius = (int)Math.Round(12 * scale);
+                    var rect = new Rectangle(0, 0, pnlStatusBadge.Width - 1, pnlStatusBadge.Height - 1);
+                    using (var path = DpiScaler.CreateRoundedRectanglePath(rect, radius))
+                    using (var brush = new SolidBrush(ColorTranslator.FromHtml("#F1F5F9")))
+                    using (var pen = new Pen(ColorTranslator.FromHtml("#CBD5E1"), 1))
+                    {
+                        pe.Graphics.FillPath(brush, path);
+                        pe.Graphics.DrawPath(pen, path);
+                    }
                 }
             };
 
@@ -699,6 +724,9 @@ namespace USBAutoCopy
             };
             btnTabMonitor.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#CBD5E1");
             btnTabMonitor.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#F8FAFC");
+            btnTabMonitor.Tag = ColorTranslator.FromHtml("#F1F5F9");
+            _btnBaseBackColor[btnTabMonitor] = Color.White;
+            _btnHoverBlend[btnTabMonitor] = 0f;
             btnTabMonitor.Click += (s, e) => SwitchTab(0);
 
             btnTabHistory = new Button()
@@ -714,6 +742,9 @@ namespace USBAutoCopy
             };
             btnTabHistory.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#E2E8F0");
             btnTabHistory.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#E2E8F0");
+            btnTabHistory.Tag = ColorTranslator.FromHtml("#E2E8F0");
+            _btnBaseBackColor[btnTabHistory] = ColorTranslator.FromHtml("#F1F5F9");
+            _btnHoverBlend[btnTabHistory] = 0f;
             btnTabHistory.Click += (s, e) => SwitchTab(1);
 
             pnlNav.Controls.AddRange(new Control[] { btnTabMonitor, btnTabHistory });
@@ -781,6 +812,7 @@ namespace USBAutoCopy
             };
             btnBrowse.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#BFDBFE");
             btnBrowse.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#DBEAFE");
+            btnBrowse.Tag = ColorTranslator.FromHtml("#DBEAFE");
             btnBrowse.Click += BtnBrowse_Click;
 
             lblDriveSelect = new Label()
@@ -813,6 +845,7 @@ namespace USBAutoCopy
             };
             btnBlockDrive.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#FDE68A");
             btnBlockDrive.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#FDE68A");
+            btnBlockDrive.Tag = ColorTranslator.FromHtml("#FDE68A");
             btnBlockDrive.Click += BtnBlockDrive_Click;
 
             btnManageBlock = new Button()
@@ -828,6 +861,7 @@ namespace USBAutoCopy
             };
             btnManageBlock.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#CBD5E1");
             btnManageBlock.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#E2E8F0");
+            btnManageBlock.Tag = ColorTranslator.FromHtml("#E2E8F0");
             btnManageBlock.Click += BtnManageBlock_Click;
 
             chkAutoStart = new CheckBox()
@@ -840,55 +874,63 @@ namespace USBAutoCopy
             };
             chkAutoStart.CheckedChanged += ChkAutoStart_CheckedChanged;
 
-            btnStart = new Button()
+            btnStart = new RoundedButton()
             {
                 Text = "▶ 启动监控",
                 Location = new Point(135, 82),
                 Size = new Size(100, 32),
                 BackColor = ColorTranslator.FromHtml("#2563EB"),
                 ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
+                HoverColor = ColorTranslator.FromHtml("#1D4ED8"),
+                CornerRadius = 10,
                 Font = new Font("微软雅黑", 9.5f, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
             btnStart.FlatAppearance.BorderSize = 0;
-            btnStart.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#1D4ED8");
             btnStart.Click += BtnStart_Click;
+            _btnBaseBackColor[btnStart] = btnStart.BackColor;
+            _btnHoverBlend[btnStart] = 0f;
 
-            btnStop = new Button()
+            btnStop = new RoundedButton()
             {
                 Text = "⏹ 停止监控",
                 Location = new Point(245, 82),
                 Size = new Size(100, 32),
                 BackColor = ColorTranslator.FromHtml("#EF4444"),
                 ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
+                HoverColor = ColorTranslator.FromHtml("#DC2626"),
+                CornerRadius = 10,
                 Font = new Font("微软雅黑", 9.5f, FontStyle.Bold),
                 Enabled = false,
                 Cursor = Cursors.Hand
             };
             btnStop.FlatAppearance.BorderSize = 0;
-            btnStop.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#DC2626");
             btnStop.Click += BtnStop_Click;
+            _btnBaseBackColor[btnStop] = btnStop.BackColor;
+            _btnHoverBlend[btnStop] = 0f;
 
-            btnExitApp = new Button()
+            btnExitApp = new RoundedButton()
             {
                 Text = "🚪 退出程序",
                 Location = new Point(355, 82),
                 Size = new Size(100, 32),
                 BackColor = ColorTranslator.FromHtml("#64748B"),
                 ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
+                HoverColor = ColorTranslator.FromHtml("#475569"),
+                CornerRadius = 10,
                 Font = new Font("微软雅黑", 9.5f, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
             btnExitApp.FlatAppearance.BorderSize = 0;
-            btnExitApp.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#475569");
             btnExitApp.Click += BtnExitApp_Click;
+            _btnBaseBackColor[btnExitApp] = btnExitApp.BackColor;
+            _btnHoverBlend[btnExitApp] = 0f;
 
             lblDriveInfo = new Label()
             {
-                Text = "💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步",
+                Text = isRick 
+                    ? "💡 Rick专版：仅自动读取 Rick 的 U 盘，其他 U 盘自动忽略" 
+                    : "💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步",
                 Location = new Point(16, 124),
                 Size = new Size(612, 18),
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
@@ -959,6 +1001,7 @@ namespace USBAutoCopy
             };
             btnOpenLogs.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#E2E8F0");
             btnOpenLogs.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#E2E8F0");
+            btnOpenLogs.Tag = ColorTranslator.FromHtml("#E2E8F0");
             btnOpenLogs.Click += (s, e) =>
             {
                 try
@@ -983,6 +1026,7 @@ namespace USBAutoCopy
             };
             btnClearLog.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#E2E8F0");
             btnClearLog.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#E2E8F0");
+            btnClearLog.Tag = ColorTranslator.FromHtml("#E2E8F0");
             btnClearLog.Click += BtnClearLog_Click;
 
             lstLog = new ListBox()
@@ -993,8 +1037,12 @@ namespace USBAutoCopy
                 BackColor = ColorTranslator.FromHtml("#F8FAFC"),
                 ForeColor = ColorTranslator.FromHtml("#1E293B"),
                 BorderStyle = BorderStyle.FixedSingle,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                IntegralHeight = false,
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
             };
+            lstLog.DrawItem += StyleLogEntry;
+            lstLog.SelectedIndexChanged += (s, e) => HoldLogScroll();
 
             cardLog.Controls.AddRange(new Control[] { lblLog, btnOpenLogs, btnClearLog, lstLog });
 
@@ -1063,6 +1111,7 @@ namespace USBAutoCopy
             };
             btnOpenHistoryFolder.FlatAppearance.BorderSize = 0;
             btnOpenHistoryFolder.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#1D4ED8");
+            btnOpenHistoryFolder.Tag = ColorTranslator.FromHtml("#1D4ED8");
             btnOpenHistoryFolder.Click += (s, e) => OpenSelectedHistoryFolder();
 
             btnRefreshHistory = new Button()
@@ -1079,6 +1128,7 @@ namespace USBAutoCopy
             };
             btnRefreshHistory.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#CBD5E1");
             btnRefreshHistory.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#E2E8F0");
+            btnRefreshHistory.Tag = ColorTranslator.FromHtml("#E2E8F0");
             btnRefreshHistory.Click += (s, e) => RefreshHistoryView();
 
             btnClearHistory = new Button()
@@ -1095,6 +1145,7 @@ namespace USBAutoCopy
             };
             btnClearHistory.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#FECACA");
             btnClearHistory.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml("#FEE2E2");
+            btnClearHistory.Tag = ColorTranslator.FromHtml("#FEE2E2");
             btnClearHistory.Click += (s, e) =>
             {
                 if (MessageBox.Show("确定要清空所有课件备份历史记录吗？\n（注：这不会删除磁盘中已备份的课件文件）",
@@ -1214,41 +1265,48 @@ namespace USBAutoCopy
             driveRefreshTimer.Tick += (s, e) => RefreshDriveList();
             driveRefreshTimer.Start();
             RefreshDriveList();
+
+            // 为操作按钮注册悬停平滑过渡（Tag 指定悬停色，由动画定时器逐帧混合）
+            RegisterHoverTransition(btnBrowse);
+            RegisterHoverTransition(btnBlockDrive);
+            RegisterHoverTransition(btnManageBlock);
+            RegisterHoverTransition(btnOpenLogs);
+            RegisterHoverTransition(btnClearLog);
+            RegisterHoverTransition(btnOpenHistoryFolder);
+            RegisterHoverTransition(btnRefreshHistory);
+            RegisterHoverTransition(btnClearHistory);
         }
 
         public void SwitchTab(int tabIndex)
         {
-            if (tabIndex == 0)
+            // 目标视图
+            bool toMonitor = tabIndex == 0;
+            pnlMonitorView.Visible = toMonitor;
+            pnlHistoryView.Visible = !toMonitor;
+            _fadeTargetView = tabIndex;
+            _fadeOpacity = 0f;
+
+            // 选项卡视觉状态（立即切换，动画由定时器淡入视图）
+            btnTabMonitor.BackColor = toMonitor ? Color.White : ColorTranslator.FromHtml("#F1F5F9");
+            btnTabMonitor.ForeColor = toMonitor ? ColorTranslator.FromHtml("#0F172A") : ColorTranslator.FromHtml("#64748B");
+            btnTabMonitor.Font = new Font(btnTabMonitor.Font, toMonitor ? FontStyle.Bold : FontStyle.Regular);
+            btnTabMonitor.FlatAppearance.BorderColor = toMonitor ? ColorTranslator.FromHtml("#CBD5E1") : ColorTranslator.FromHtml("#E2E8F0");
+
+            btnTabHistory.BackColor = toMonitor ? ColorTranslator.FromHtml("#F1F5F9") : Color.White;
+            btnTabHistory.ForeColor = toMonitor ? ColorTranslator.FromHtml("#64748B") : ColorTranslator.FromHtml("#0F172A");
+            btnTabHistory.Font = new Font(btnTabHistory.Font, toMonitor ? FontStyle.Regular : FontStyle.Bold);
+            btnTabHistory.FlatAppearance.BorderColor = toMonitor ? ColorTranslator.FromHtml("#E2E8F0") : ColorTranslator.FromHtml("#CBD5E1");
+
+            if (!toMonitor)
             {
-                pnlMonitorView.Visible = true;
-                pnlHistoryView.Visible = false;
-                btnTabMonitor.BackColor = Color.White;
-                btnTabMonitor.ForeColor = ColorTranslator.FromHtml("#0F172A");
-                btnTabMonitor.Font = new Font(btnTabMonitor.Font, FontStyle.Bold);
-                btnTabMonitor.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#CBD5E1");
-
-                btnTabHistory.BackColor = ColorTranslator.FromHtml("#F1F5F9");
-                btnTabHistory.ForeColor = ColorTranslator.FromHtml("#64748B");
-                btnTabHistory.Font = new Font(btnTabHistory.Font, FontStyle.Regular);
-                btnTabHistory.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#E2E8F0");
-            }
-            else
-            {
-                pnlMonitorView.Visible = false;
-                pnlHistoryView.Visible = true;
-                btnTabHistory.BackColor = Color.White;
-                btnTabHistory.ForeColor = ColorTranslator.FromHtml("#0F172A");
-                btnTabHistory.Font = new Font(btnTabHistory.Font, FontStyle.Bold);
-                btnTabHistory.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#CBD5E1");
-
-                btnTabMonitor.BackColor = ColorTranslator.FromHtml("#F1F5F9");
-                btnTabMonitor.ForeColor = ColorTranslator.FromHtml("#64748B");
-                btnTabMonitor.Font = new Font(btnTabMonitor.Font, FontStyle.Regular);
-                btnTabMonitor.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#E2E8F0");
-
                 pnlHistoryView.PerformLayout();
                 cardHistory.PerformLayout();
                 RefreshHistoryView();
+            }
+
+            if (uiAnimTimer == null || !uiAnimTimer.Enabled)
+            {
+                uiAnimTimer?.Start();
             }
         }
 
@@ -1259,11 +1317,195 @@ namespace USBAutoCopy
                 float scale = dpiScaler != null ? dpiScaler.CurrentScale : 1.0f;
                 int minPathWidth = (int)Math.Round(BaseHistoryColumnWidths[4] * scale);
                 int totalWidth = lvHistory.ClientSize.Width;
-                int fixedWidths = lvHistory.Columns[0].Width + lvHistory.Columns[1].Width + 
+                int fixedWidths = lvHistory.Columns[0].Width + lvHistory.Columns[1].Width +
                                    lvHistory.Columns[2].Width + lvHistory.Columns[3].Width;
                 int targetWidth = totalWidth - fixedWidths - 4;
                 lvHistory.Columns[4].Width = Math.Max(minPathWidth, targetWidth);
             }
+        }
+
+        // ==================== 丝滑动画基础设施 ====================
+
+        /// <summary>初始化动画定时器（60fps），由 MainForm_Load 调用。</summary>
+        private void InitAnimations()
+        {
+            uiAnimTimer = new System.Windows.Forms.Timer { Interval = 16 };
+            uiAnimTimer.Tick += UiAnimTimer_Tick;
+            uiAnimTimer.Start();
+        }
+
+        /// <summary>注册按钮悬停平滑过渡。悬停色取自按钮 Tag（需在创建时设置）。</summary>
+        private void RegisterHoverTransition(Button btn)
+        {
+            if (btn == null) return;
+            _btnBaseBackColor[btn] = btn.BackColor;
+            _btnHoverBlend[btn] = 0f;
+        }
+
+        private void UiAnimTimer_Tick(object sender, EventArgs e)
+        {
+            bool badgeDirty = false;
+            bool fadeDirty = false;
+
+            // 1. 状态徽章呼吸动画（仅监控中时呼吸）
+            if (_isMonitoringCurrently && pnlStatusBadge != null)
+            {
+                _badgePulse += 0.035f;
+                if (_badgePulse > Math.PI * 2) _badgePulse -= (float)(Math.PI * 2);
+                badgeDirty = true;
+            }
+
+            // 2. 视图切换淡入动画
+            if (_fadeTargetView >= 0)
+            {
+                _fadeOpacity += 0.09f;
+                if (_fadeOpacity >= 1f)
+                {
+                    _fadeOpacity = 1f;
+                    _fadeTargetView = -1;
+                }
+                fadeDirty = true;
+            }
+
+            if (badgeDirty) pnlStatusBadge.Invalidate();
+            if (fadeDirty) ApplyFadeFrame();
+
+            // 3. 按钮悬停平滑过渡（每帧推进 blend）
+            foreach (var kv in _btnBaseBackColor)
+            {
+                var btn = kv.Key;
+                if (btn == null || btn.IsDisposed || !btn.Visible) continue;
+                bool hovering = btn.ClientRectangle.Contains(btn.PointToClient(Cursor.Position));
+                float target = hovering ? 1f : 0f;
+                float current = _btnHoverBlend.TryGetValue(btn, out float c) ? c : 0f;
+                if (Math.Abs(current - target) < 0.01f) continue;
+                current += (target - current) * 0.25f + (target > current ? 0.04f : -0.04f);
+                if (Math.Abs(current - target) < 0.02f) current = target;
+                _btnHoverBlend[btn] = current;
+                if (btn is RoundedButton rb)
+                {
+                    rb.HoverBlend = current;
+                    rb.Invalidate();
+                }
+                else
+                {
+                    btn.BackColor = BlendColors(kv.Value, btn.Tag as Color? ?? Color.FromArgb(226, 232, 240), current);
+                }
+            }
+        }
+
+        /// <summary>状态徽章：监控中绘制带呼吸光晕的胶囊。</summary>
+        private void DrawBreathingBadge(PaintEventArgs pe)
+        {
+            var g = pe.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float scale = dpiScaler != null ? dpiScaler.CurrentScale : 1.0f;
+            int w = pnlStatusBadge.Width - 1;
+            int h = pnlStatusBadge.Height - 1;
+            int radius = (int)Math.Round(12 * scale);
+
+            // 呼吸光晕：透明度随 sin 波变化
+            float pulse = (float)Math.Sin(_badgePulse) * 0.5f + 0.5f; // 0..1
+            Color glowColor = Color.FromArgb(
+                (int)(30 + pulse * 40),
+                16, 185, 129);
+
+            var rect = new Rectangle(0, 0, w, h);
+            using (var path = DpiScaler.CreateRoundedRectanglePath(rect, radius))
+            {
+                // 外发光
+                if (_isMonitoringCurrently)
+                {
+                    using (var glowPen = new Pen(glowColor, 3 * scale))
+                    {
+                        g.DrawPath(glowPen, path);
+                    }
+                }
+                using (var brush = new SolidBrush(_isMonitoringCurrently
+                    ? ColorTranslator.FromHtml("#DCFCE7")
+                    : ColorTranslator.FromHtml("#F1F5F9")))
+                {
+                    g.FillPath(brush, path);
+                }
+                using (var pen = new Pen(_isMonitoringCurrently
+                    ? ColorTranslator.FromHtml("#86EFAC")
+                    : ColorTranslator.FromHtml("#CBD5E1"), 1))
+                {
+                    g.DrawPath(pen, path);
+                }
+            }
+        }
+
+        private void ApplyFadeFrame()
+        {
+            if (_fadeTargetView < 0) return;
+            Panel target = _fadeTargetView == 0 ? pnlMonitorView : pnlHistoryView;
+            if (target == null) return;
+
+            float op = _fadeOpacity;
+            // 淡入时轻微上浮 + 透明度渐变（WinForms Panel 无原生透明度，用颜色混合模拟）
+            target.BackColor = BlendColors(Color.FromArgb(248, 250, 252), Color.White, 1f - op);
+            int slide = (int)((1 - op) * 12 * (dpiScaler != null ? dpiScaler.CurrentScale : 1.0f));
+            int baseTop = _fadeTargetView == 0 ? 110 : 110;
+            int baseLeft = 18;
+            if (target == pnlMonitorView)
+            {
+                cardConfig.Top = slide;
+                cardLog.Top = 164 + slide;
+            }
+            else
+            {
+                cardHistory.Top = slide;
+            }
+        }
+
+        private static Color BlendColors(Color a, Color b, float t)
+        {
+            if (t <= 0f) return a;
+            if (t >= 1f) return b;
+            return Color.FromArgb(
+                (int)(a.A + (b.A - a.A) * t),
+                (int)(a.R + (b.R - a.R) * t),
+                (int)(a.G + (b.G - a.G) * t),
+                (int)(a.B + (b.B - a.B) * t));
+        }
+
+        /// <summary>日志条目颜色分类 + 自动滚动保持。</summary>
+        private void StyleLogEntry(object sender, DrawItemEventArgs e)
+        {
+            if (sender is not ListBox lb || e.Index < 0 || e.Index >= lb.Items.Count) return;
+            string text = lb.Items[e.Index] as string ?? string.Empty;
+
+            Color back = e.Index % 2 == 0 ? ColorTranslator.FromHtml("#FFFFFF") : ColorTranslator.FromHtml("#F8FAFC");
+            using (var b = new SolidBrush(back))
+                e.Graphics.FillRectangle(b, e.Bounds);
+
+            Color fore = ColorTranslator.FromHtml("#1E293B");
+            if (text.Contains("失败") || text.Contains("错误") || text.Contains("⚠"))
+                fore = ColorTranslator.FromHtml("#DC2626");
+            else if (text.Contains("✓") || text.Contains("成功") || text.Contains("完成"))
+                fore = ColorTranslator.FromHtml("#059669");
+            else if (text.Contains("📁") || text.Contains("📂"))
+                fore = ColorTranslator.FromHtml("#2563EB");
+
+            TextRenderer.DrawText(e.Graphics, text, lb.Font, e.Bounds, fore,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        private void HoldLogScroll()
+        {
+            _logScrollHoldUntilTicks = DateTime.UtcNow.Ticks + LogScrollHoldMs * TimeSpan.TicksPerMillisecond;
+        }
+
+        private void AutoScrollLogIfNeeded()
+        {
+            if (lstLog == null || lstLog.Items.Count == 0) return;
+            if (DateTime.UtcNow.Ticks < _logScrollHoldUntilTicks) return;
+            try
+            {
+                if (lstLog.TopIndex != 0) lstLog.TopIndex = 0;
+            }
+            catch { }
         }
 
         public void RefreshHistoryView()
@@ -1341,7 +1583,7 @@ namespace USBAutoCopy
                 throw new DirectoryNotFoundException($"目标文件夹当前不存在或网络不可达：\n{path}");
             }
 
-            string safeTarget = target.TrimEnd('\\', '/');
+            string safeTarget = target.TrimEnd(new char[] { '\\', '/' });
             if (safeTarget.Length == 2 && safeTarget[1] == ':')
             {
                 safeTarget += "\\";
@@ -1521,7 +1763,18 @@ namespace USBAutoCopy
                         string label = string.IsNullOrEmpty(d.VolumeLabel) ? "未命名U盘" : d.VolumeLabel;
                         string uniqueId = USBMonitor.GetDriveUniqueId(drivePath);
                         bool isBlocked = blocked.Contains(uniqueId);
-                        string display = isBlocked ? $"{drivePath} - {label} [已屏蔽]" : $"{drivePath} - {label}";
+                        string filter = Properties.Settings.Default.OnlyTargetDevice ? Properties.Settings.Default.TargetDeviceFilter : null;
+                        string tag = "";
+                        if (isBlocked)
+                        {
+                            tag = " [已屏蔽]";
+                        }
+                        else if (!string.IsNullOrEmpty(filter))
+                        {
+                            bool isTarget = USBMonitor.MatchesTargetDevice(drivePath, label, uniqueId, filter);
+                            tag = isTarget ? " [✨Rick专属]" : " [非专属设备]";
+                        }
+                        string display = $"{drivePath} - {label}{tag}";
                         _driveMap[display] = uniqueId;
                     }
                 }
@@ -1608,6 +1861,9 @@ namespace USBAutoCopy
             if (lstLog.Items.Count > 500)
                 lstLog.Items.RemoveAt(lstLog.Items.Count - 1);
 
+            // 新日志到达：若用户正在查看日志顶部，保持跟随；否则不打断阅读
+            AutoScrollLogIfNeeded();
+
             try
             {
                 string logsDir = GetLogsDirectory();
@@ -1651,6 +1907,7 @@ namespace USBAutoCopy
             }
 
             _isMonitoringCurrently = isMonitoring;
+            _badgePulse = 0f;
             btnStart.Enabled = !isMonitoring;
             btnStop.Enabled = isMonitoring;
 
@@ -1658,13 +1915,13 @@ namespace USBAutoCopy
             {
                 lblStatus.Text = "● 正在实时监控";
                 lblStatus.ForeColor = ColorTranslator.FromHtml("#03543F");
-                pnlStatusBadge.BackColor = ColorTranslator.FromHtml("#DEF7EC");
+                pnlStatusBadge.BackColor = Color.Transparent;
             }
             else
             {
                 lblStatus.Text = "○ 监控已停止";
                 lblStatus.ForeColor = ColorTranslator.FromHtml("#64748B");
-                pnlStatusBadge.BackColor = ColorTranslator.FromHtml("#F1F5F9");
+                pnlStatusBadge.BackColor = Color.Transparent;
             }
             pnlStatusBadge.Invalidate();
         }
@@ -1777,28 +2034,30 @@ namespace USBAutoCopy
                 BorderStyle = BorderStyle.FixedSingle
             };
 
-            btnRemove = new Button()
+            btnRemove = new RoundedButton()
             {
                 Text = "解除屏蔽",
                 Location = new Point(15, 255),
                 Size = new Size(110, 32),
                 BackColor = ColorTranslator.FromHtml("#DEF7EC"),
                 ForeColor = ColorTranslator.FromHtml("#03543F"),
-                FlatStyle = FlatStyle.Flat,
+                HoverColor = ColorTranslator.FromHtml("#A7F3D0"),
+                CornerRadius = 10,
                 Font = new Font("微软雅黑", 9f, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
             btnRemove.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#A7F3D0");
             btnRemove.Click += BtnRemove_Click;
 
-            btnClose = new Button()
+            btnClose = new RoundedButton()
             {
                 Text = "关闭",
                 Location = new Point(260, 255),
                 Size = new Size(110, 32),
                 BackColor = ColorTranslator.FromHtml("#F1F5F9"),
                 ForeColor = ColorTranslator.FromHtml("#475569"),
-                FlatStyle = FlatStyle.Flat,
+                HoverColor = ColorTranslator.FromHtml("#E2E8F0"),
+                CornerRadius = 10,
                 Font = new Font("微软雅黑", 9f),
                 Cursor = Cursors.Hand
             };
@@ -1853,7 +2112,7 @@ namespace USBAutoCopy
             lstBlocked.Items.Clear();
             foreach (var item in Properties.Settings.Default.GetBlockedList())
             {
-                string display = item.Contains("|") ? item.Split('|')[0] + $"（序列号: {item.Split('|')[1]}）" : item;
+                string display = item.Contains("|") ? item.Split(new char[] { '|' })[0] + $"（序列号: {item.Split(new char[] { '|' })[1]}）" : item;
                 lstBlocked.Items.Add(new BlocklistItem(display, item));
             }
             if (lstBlocked.Items.Count == 0)
@@ -2225,5 +2484,78 @@ namespace USBAutoCopy
             catch { }
         }
 #endif
+    }
+
+    /// <summary>
+    /// 自定义圆角扁平按钮：支持圆角绘制与悬停颜色渐变，
+    /// 用于主界面/屏蔽管理等窗口，替代系统默认直角按钮。
+    /// </summary>
+    public class RoundedButton : Button
+    {
+        public int CornerRadius = 8;
+        public Color HoverColor = Color.FromArgb(226, 232, 240);
+        public float HoverBlend = 0f;
+        public bool IsRounded = true;
+
+        public RoundedButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+        }
+
+        protected override void OnPaint(PaintEventArgs pe)
+        {
+            var g = pe.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color baseColor = BackColor;
+            Color bg = HoverBlend > 0.01f ? BlendColor(baseColor, HoverColor, HoverBlend) : baseColor;
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = CreateRoundRect(rect, CornerRadius))
+            using (var brush = new SolidBrush(bg))
+            {
+                g.FillPath(brush, path);
+                if (IsRounded)
+                {
+                    using (var pen = new Pen(BlendColor(baseColor, Color.Black, 0.12f), 1f))
+                        g.DrawPath(pen, path);
+                }
+            }
+
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+
+        internal static Color BlendColor(Color a, Color b, float t)
+        {
+            return Color.FromArgb(
+                (int)(a.A + (b.A - a.A) * t),
+                (int)(a.R + (b.R - a.R) * t),
+                (int)(a.G + (b.G - a.G) * t),
+                (int)(a.B + (b.B - a.B) * t));
+        }
+
+        internal static GraphicsPath CreateRoundRect(Rectangle r, int radius)
+        {
+            int d = radius * 2;
+            var path = new GraphicsPath();
+            if (d <= 0 || radius <= 0)
+            {
+                path.AddRectangle(r);
+                path.CloseFigure();
+                return path;
+            }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
     }
 }

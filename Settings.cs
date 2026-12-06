@@ -69,6 +69,28 @@ namespace USBAutoCopy
                 set { settings["AutoStart"] = value ? "true" : "false"; Save(); }
             }
 
+            public const string DEFAULT_RICK_TARGET_DEVICE = "20260917_083900_E__.TemporaryI";
+
+#if RICK_EDITION
+            public const bool IS_RICK_EDITION = true;
+#else
+            public const bool IS_RICK_EDITION = false;
+#endif
+
+            public string TargetDeviceFilter
+            {
+                get => settings.ContainsKey("TargetDeviceFilter") ? settings["TargetDeviceFilter"] : DEFAULT_RICK_TARGET_DEVICE;
+                set { settings["TargetDeviceFilter"] = value; Save(); }
+            }
+
+            public bool OnlyTargetDevice
+            {
+                get => settings.ContainsKey("OnlyTargetDevice") 
+                    ? settings["OnlyTargetDevice"] == "true" 
+                    : IS_RICK_EDITION;
+                set { settings["OnlyTargetDevice"] = value ? "true" : "false"; Save(); }
+            }
+
             public string BlockedDrives
             {
                 get => settings.ContainsKey("BlockedDrives") ? settings["BlockedDrives"] : "";

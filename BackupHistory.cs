@@ -240,7 +240,7 @@ namespace USBAutoCopy
         public static bool UpdateStatusByFolderName(string folderName, string newStatus, string newTargetFolder = null)
         {
             if (string.IsNullOrEmpty(folderName)) return false;
-            folderName = folderName.Trim().TrimEnd('\\', '/');
+            folderName = folderName.Trim().TrimEnd(new char[] { '\\', '/' });
             if (string.IsNullOrEmpty(folderName)) return false;
 
             bool modified = false;
@@ -252,7 +252,7 @@ namespace USBAutoCopy
                 {
                     if (!string.IsNullOrEmpty(r.TargetFolder))
                     {
-                        string trimmed = r.TargetFolder.TrimEnd('\\', '/');
+                        string trimmed = r.TargetFolder.TrimEnd(new char[] { '\\', '/' });
                         int lastSep = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
                         string rFolder = lastSep >= 0 ? trimmed.Substring(lastSep + 1) : trimmed;
 
