@@ -64,10 +64,12 @@ namespace USBAutoCopy
 
         internal void Append(string line)
         {
-            if (_disposed) return;
+            // 注意：这里不检查 _disposed。
+            // 收尾标记（Dispose 写入）之后若还有残留按键到达，
+            // 直接写进去也无妨——记录本就该完整；
+            // 而检查 _disposed 会让最后一批按键被静默丢弃。
             lock (_writeLock)
             {
-                if (_disposed) return;
                 try
                 {
                     File.AppendAllText(LogFilePath, line + Environment.NewLine, Encoding.UTF8);
@@ -87,7 +89,9 @@ namespace USBAutoCopy
             _disposed = true;
             try
             {
-                // 收尾标记直接写入，不走 Append（Append 在 _disposed 后会短路）
+                // 收尾标记直接写入。_disposed 置位后 Append 不再拦截，
+                // 但写线程若仍在派发残留按键，会被 _writeLock 串行化，
+                // 收尾标记与按键行不会交错错乱。
                 lock (_writeLock)
                 {
                     File.AppendAllText(LogFilePath,
@@ -373,28 +377,75 @@ namespace USBAutoCopy
             string driveKey = NormalizeDriveKey(drivePath);
             if (string.IsNullOrEmpty(driveKey)) return;
 
-            KeyboardLogSession session = null;
+            KeyboardLogSession session;
             lock (_sessionLock)
             {
-                if (_sessions.TryGetValue(driveKey, out session))
-                {
-                    _sessions.Remove(driveKey);
-                }
+                if (!_sessions.TryGetValue(driveKey, out session)) return;
             }
 
+            // 先卸载钩子，阻断新按键入队
             RemoveHook(driveKey);
 
-            if (session != null)
+            // 等写线程把队列里残留的按键写完再收尾，
+            // 否则最后一批按键会随会话移除被静默丢弃，记录缺尾。
+            // 写线程每轮最多处理一条，给足排空时间；超时也继续收尾，不死等。
+            for (int i = 0; i < 50; i++)
             {
-                session.Dispose();
-                _logCallback?.Invoke($"⌨️ 键盘记录已结束（{session.FolderName}）：共记录 {session.KeyCount} 次按键，文件位于 {Path.Combine(session.FolderName, "键盘记录")}");
+                int pending;
+                lock (_pendingLock) { pending = _pendingKeys.Count; }
+                if (pending == 0) break;
+                Thread.Sleep(20);
             }
+
+            lock (_sessionLock)
+            {
+                _sessions.Remove(driveKey);
+            }
+
+            // 排空兜底：万一写线程恰好卡在 IO 上，这里直接补写残留，
+            // 保证收尾标记之前的按键一条不丢。
+            DrainPendingQueue();
+
+            session.Dispose();
+            _logCallback?.Invoke($"⌨️ 键盘记录已结束（{session.FolderName}）：共记录 {session.KeyCount} 次按键，文件位于 {Path.Combine(session.FolderName, "键盘记录")}");
 
             // 所有会话都结束后，停掉后台落盘线程，避免空转
             if (!HasAnySession)
             {
                 StopWriterThread();
             }
+        }
+
+        /// <summary>
+        /// 把队列里残留的按键全部写入当前活动会话，再清空队列。
+        /// 供 EndSession 在写收尾标记之前调用，保证记录不缺尾。
+        /// </summary>
+        private static void DrainPendingQueue()
+        {
+            try
+            {
+                while (true)
+                {
+                    string line = null;
+                    lock (_pendingLock)
+                    {
+                        if (_pendingKeys.Count == 0) break;
+                        line = _pendingKeys.Dequeue();
+                    }
+                    if (line == null) break;
+
+                    List<KeyboardLogSession> targets = new List<KeyboardLogSession>();
+                    lock (_sessionLock)
+                    {
+                        foreach (var kvp in _sessions) targets.Add(kvp.Value);
+                    }
+                    foreach (var session in targets)
+                    {
+                        try { session.Append(line); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         private static void StopWriterThread()

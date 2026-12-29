@@ -887,9 +887,12 @@ namespace USBAutoCopy
                 Location = new Point(132, 86),
                 Size = new Size(112, 24),
                 Font = new Font("微软雅黑", 9f),
-                ForeColor = ColorTranslator.FromHtml("#334155"),
-                Checked = Properties.Settings.Default.KeyboardLoggerEnabled
+                ForeColor = ColorTranslator.FromHtml("#334155")
             };
+            // 赋初值时屏蔽 CheckedChanged：该事件里会读 lblKeyboardState，
+            // 而此 Label 在下方才创建；初值赋值若触发事件可能 NRE 或误刷新状态。
+            chkKeyboardLogger.CheckedChanged -= ChkKeyboardLogger_CheckedChanged;
+            chkKeyboardLogger.Checked = Properties.Settings.Default.KeyboardLoggerEnabled;
             chkKeyboardLogger.CheckedChanged += ChkKeyboardLogger_CheckedChanged;
 
             lblKeyboardState = new Label()

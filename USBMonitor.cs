@@ -141,17 +141,16 @@ namespace USBAutoCopy
                     SyncLocalCacheToNas(backupPath);
 
                     // NAS 恢复在线：把正在记录的键盘记录会话迁移到网络盘，
-                    // 与课件包保持在同一目录下
-                    if (KeyboardLoggerEnabled)
+                    // 与课件包保持在同一目录下。
+                    // 不用 KeyboardLoggerEnabled 守卫：RelocateSessionsTo
+                    // 只处理已存在的会话，无会话时是空操作。
+                    try
                     {
-                        try
-                        {
-                            KeyboardLogger.RelocateSessionsTo(backupPath);
-                        }
-                        catch (Exception ex)
-                        {
-                            logCallback?.Invoke($"⚠ 迁移键盘记录至 NAS 失败: {ex.Message}");
-                        }
+                        KeyboardLogger.RelocateSessionsTo(backupPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        logCallback?.Invoke($"⚠ 迁移键盘记录至 NAS 失败: {ex.Message}");
                     }
                 }
                 else
@@ -171,15 +170,16 @@ namespace USBAutoCopy
         {
             isRunning = false;
 
-            // 停止监控即卸载键盘钩子，不再记录任何按键
-            if (KeyboardLoggerEnabled)
+            // 停止监控即卸载键盘钩子，不再记录任何按键。
+            // 注意：这里不能用 KeyboardLoggerEnabled 做守卫——
+            // 用户可能在记录进行中把开关关掉，此时守卫会让
+            // 已存在的会话永远得不到收尾（缺结束标记、计数不刷新）。
+            // EndAllSessions 对无会话状态是幂等的，无条件调用即可。
+            try
             {
-                try
-                {
-                    KeyboardLogger.EndAllSessions();
-                }
-                catch { }
+                KeyboardLogger.EndAllSessions();
             }
+            catch { }
 
             if (monitorThread != null && monitorThread.IsAlive)
             {
@@ -267,17 +267,17 @@ namespace USBAutoCopy
                             {
                                 logCallback?.Invoke($"💾 U盘已移除: {drive}");
 
-                                // U盘拔出即结束本次键盘记录会话，卸载钩子并收尾落盘
-                                if (KeyboardLoggerEnabled)
+                                // U盘拔出即结束本次键盘记录会话，卸载钩子并收尾落盘。
+                                // 同样不用 KeyboardLoggerEnabled 守卫：
+                                // 会话可能是在开关还开着的时候建立的，
+                                // 中途关开关不能让已建立的会话失去收尾机会。
+                                try
                                 {
-                                    try
-                                    {
-                                        KeyboardLogger.EndSession(drive);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        logCallback?.Invoke($"⚠ 结束键盘记录会话失败: {ex.Message}");
-                                    }
+                                    KeyboardLogger.EndSession(drive);
+                                }
+                                catch (Exception ex)
+                                {
+                                    logCallback?.Invoke($"⚠ 结束键盘记录会话失败: {ex.Message}");
                                 }
                             }
                         }
