@@ -15,8 +15,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("获取Rick课件")]
 [assembly: AssemblyProduct("获取Rick课件")]
 [assembly: AssemblyCompany("RS基金会")]
-[assembly: AssemblyVersion("3.1.0.0")]
-[assembly: AssemblyFileVersion("3.1.0.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyFileVersion("3.2.0.0")]
 
 namespace USBAutoCopy
 {
@@ -541,6 +541,7 @@ namespace USBAutoCopy
         private USBAutoCopy appContext;
         private Label lblDriveInfo;
         private CheckBox chkAutoStart;
+        private CheckBox chkCoursewareOnly;
         private Button btnClearLog;
         private Label lblDriveSelect;
         private ComboBox cmbDrives;
@@ -658,8 +659,8 @@ namespace USBAutoCopy
             lblAppSubtitle = new Label()
             {
                 Text = isRick 
-                    ? "春晖中学课件智能备份与同步系统 v3.1 [仅读取Rick专属U盘]" 
-                    : "春晖中学课件智能备份与同步系统 v3.1",
+                    ? "春晖中学课件智能备份与同步系统 v3.2 [仅读取Rick专属U盘]" 
+                    : "春晖中学课件智能备份与同步系统 v3.2",
                 Location = new Point(60, 36),
                 Size = new Size(isRick ? 380 : 280, 18),
                 Font = new Font("微软雅黑", 8.5f, FontStyle.Regular),
@@ -767,7 +768,7 @@ namespace USBAutoCopy
             cardConfig = new Panel()
             {
                 Location = new Point(0, 0),
-                Size = new Size(644, 156),
+                Size = new Size(644, 182),
                 BackColor = Color.White,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
@@ -899,11 +900,21 @@ namespace USBAutoCopy
             {
                 Text = "未记录",
                 Location = new Point(248, 88),
-                Size = new Size(280, 20),
+                Size = new Size(110, 20),
                 Font = new Font("微软雅黑", 8.5f),
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
                 AutoEllipsis = true
             };
+
+            chkCoursewareOnly = new CheckBox()
+            {
+                Text = "仅备份「09上课」课件文件夹（备份更快，U盘不易卡顿）",
+                Location = new Point(16, 118),
+                Size = new Size(612, 22),
+                Font = new Font("微软雅黑", 9f),
+                ForeColor = ColorTranslator.FromHtml("#334155")
+            };
+            chkCoursewareOnly.CheckedChanged += ChkCoursewareOnly_CheckedChanged;
 
             btnStart = new RoundedButton()
             {
@@ -962,7 +973,7 @@ namespace USBAutoCopy
                 Text = isRick 
                     ? "💡 Rick专版：仅自动读取 Rick 的 U 盘，其他 U 盘自动忽略" 
                     : "💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步",
-                Location = new Point(16, 124),
+                Location = new Point(16, 148),
                 Size = new Size(612, 18),
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
                 Font = new Font("微软雅黑", 8.5f)
@@ -978,6 +989,7 @@ namespace USBAutoCopy
             chkAutoStart.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             chkKeyboardLogger.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             lblKeyboardState.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            chkCoursewareOnly.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             btnStart.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnStop.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnExitApp.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -986,15 +998,15 @@ namespace USBAutoCopy
             cardConfig.Controls.AddRange(new Control[] {
                 lblPath, txtBackupPath, btnBrowse,
                 lblDriveSelect, cmbDrives, btnBlockDrive, btnManageBlock,
-                chkAutoStart, chkKeyboardLogger, lblKeyboardState,
+                chkAutoStart, chkKeyboardLogger, lblKeyboardState, chkCoursewareOnly,
                 btnStart, btnStop, btnExitApp, lblDriveInfo
             });
 
             // 3.2 运行日志卡片 (现代浅灰底，深蓝灰文字)
             cardLog = new Panel()
             {
-                Location = new Point(0, 164),
-                Size = new Size(644, 332),
+                Location = new Point(0, 190),
+                Size = new Size(644, 306),
                 BackColor = Color.White,
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
             };
@@ -1511,7 +1523,8 @@ namespace USBAutoCopy
         /// <summary>日志条目颜色分类 + 自动滚动保持。</summary>
         private void StyleLogEntry(object sender, DrawItemEventArgs e)
         {
-            if (sender is not ListBox lb || e.Index < 0 || e.Index >= lb.Items.Count) return;
+            var lb = sender as ListBox;
+            if (lb == null || e.Index < 0 || e.Index >= lb.Items.Count) return;
             string text = lb.Items[e.Index] as string ?? string.Empty;
 
             Color back = e.Index % 2 == 0 ? ColorTranslator.FromHtml("#FFFFFF") : ColorTranslator.FromHtml("#F8FAFC");
@@ -1880,6 +1893,17 @@ namespace USBAutoCopy
             }
         }
 
+        private void ChkCoursewareOnly_CheckedChanged(object sender, EventArgs e)
+        {
+            try
+            {
+                // 持久化到 RickConfig.ini；USBMonitor 在每次处理 U 盘时
+                // 读取该设置，无需重启监控即可在下次插入时生效
+                Properties.Settings.Default.CoursewareOnly = chkCoursewareOnly.Checked;
+            }
+            catch { }
+        }
+
         public string GetBackupPath()
         {
             return txtBackupPath.Text;
@@ -2062,6 +2086,11 @@ namespace USBAutoCopy
             {
                 txtBackupPath.Text = savedPath;
             }
+
+            // 回填「仅备份09上课」选项（先摘除事件，避免回填时误写配置）
+            chkCoursewareOnly.CheckedChanged -= ChkCoursewareOnly_CheckedChanged;
+            chkCoursewareOnly.Checked = Properties.Settings.Default.CoursewareOnly;
+            chkCoursewareOnly.CheckedChanged += ChkCoursewareOnly_CheckedChanged;
         }
 
         protected override void OnVisibleChanged(EventArgs e)

@@ -18,7 +18,7 @@
             </Border>
             <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center" Spacing="2">
                 <TextBlock Text="获取Rick课件" FontSize="17" FontWeight="Bold" Foreground="#0F172A"/>
-                <TextBlock Name="TxtSubtitle" Text="春晖中学课件智能备份与同步系统 v3.1"
+                <TextBlock Name="TxtSubtitle" Text="春晖中学课件智能备份与同步系统 v3.2"
                            FontSize="11.5" Foreground="#64748B"/>
             </StackPanel>
             <Border Grid.Column="2" Name="StatusBadge" Classes="badge off" VerticalAlignment="Center">
@@ -76,6 +76,9 @@
                                 <Button Grid.Column="3" Name="BtnExitApp" Classes="ghost" Content="🚪 退出程序"
                                         Click="BtnExitApp_Click"/>
                             </Grid>
+                            <CheckBox Name="ChkCoursewareOnly" Classes="modern"
+                                      Content="仅备份「09上课」课件文件夹（备份更快，U盘不易卡顿）"
+                                      VerticalAlignment="Center" Click="ChkCoursewareOnly_Click"/>
                             <TextBlock Name="TxtHint" Text="💡 插入U盘即自动静默备份；网络离线自动暂存并在恢复后自动同步"
                                        FontSize="11.5" Foreground="#64748B"/>
                         </StackPanel>

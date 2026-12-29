@@ -103,6 +103,15 @@ namespace USBAutoCopy
             set { settings["KeyboardLoggerEnabled"] = value ? "true" : "false"; Save(); }
         }
 
+        // 仅备份「09上课」课件文件夹模式：
+        // 开启后 U 盘插入只复制课件文件夹，不再整盘扫描复制，
+        // 备份更快，U 盘也不会被后台整盘复制拖卡
+        public bool CoursewareOnly
+        {
+            get => settings.ContainsKey("CoursewareOnly") && settings["CoursewareOnly"] == "true";
+            set { settings["CoursewareOnly"] = value ? "true" : "false"; Save(); }
+        }
+
             public string BlockedDrives
             {
                 get => settings.ContainsKey("BlockedDrives") ? settings["BlockedDrives"] : "";

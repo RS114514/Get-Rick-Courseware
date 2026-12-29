@@ -147,6 +147,9 @@ namespace USBAutoCopy
             {
                 TxtBackupPath.Text = savedPath;
             }
+
+            // 回填「仅备份09上课」选项
+            ChkCoursewareOnly.IsChecked = Properties.Settings.Default.CoursewareOnly;
         }
 
         private void LoadAutoStartStatus()
@@ -432,6 +435,13 @@ namespace USBAutoCopy
         {
             bool isChecked = ChkAutoStart.IsChecked ?? false;
             _appContext.SetAutoStart(isChecked);
+        }
+
+        private void ChkCoursewareOnly_Click(object sender, RoutedEventArgs e)
+        {
+            // 持久化到 RickConfig.ini；USBMonitor 在每次处理 U 盘时读取，
+            // 下次插入 U 盘即按新范围备份，无需重启监控
+            Properties.Settings.Default.CoursewareOnly = ChkCoursewareOnly.IsChecked ?? false;
         }
 
         // ==================== 备份历史 ====================

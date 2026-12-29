@@ -22,6 +22,11 @@ namespace USBAutoCopy
         private bool isRunning;
         private HashSet<string> processedDevices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly object processedDevicesLock = new object();
+        // 正在复制中的设备集合：与 processedDevices 共用同一把锁。
+        // 用于防止枚举抖动（IsReady / Directory.Exists 瞬时失败）导致
+        // 监控循环误判 U 盘被拔出、重复触发第二份整盘并行复制，
+        // 多份复制同时读写同一 U 盘会让 U 盘极度卡顿、速度不升反降
+        private HashSet<string> inFlightCopies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> activeCopyFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly object activeCopyLock = new object();
         private static readonly object _syncLock = new object();
@@ -45,8 +50,13 @@ namespace USBAutoCopy
         // 实测对大量小文件（课件场景）提速效果尤为明显。
         private const int PARALLEL_COPY_WORKERS = 4;
 
-        // 单个复制缓冲区 1MB：增大缓冲区减少系统调用次数，提升大文件吞吐
-        private const int COPY_BUFFER_SIZE = 1024 * 1024;
+        // 单个复制缓冲区 4MB：增大缓冲区减少系统调用次数，提升大文件吞吐
+        // （4 个 Worker 峰值内存占用约 16MB，可忽略不计）
+        private const int COPY_BUFFER_SIZE = 4 * 1024 * 1024;
+
+        // 课件文件夹特征关键字：U 盘插入后优先复制根目录下名称包含
+        // 该关键字的文件夹（如「09上课」），让课件第一时间落袋
+        public const string COURSEWARE_FOLDER_KEYWORD = "09上课";
 
         // 内部委托，允许在单元测试中 Mock 获取磁盘列表、路径探测、UNC解析和通知
         internal Func<HashSet<string>> GetDrivesFunc { get; set; }
@@ -1050,20 +1060,56 @@ namespace USBAutoCopy
             return string.Empty;
         }
 
+        // 归一化设备根路径：Windows 盘符补尾部分隔符，兼容类 Unix 挂载点
+        private static string NormalizeDriveRoot(string drivePath)
+        {
+            string root = drivePath.TrimEnd(new char[] { '\\', '/' });
+            if (root.Length == 2 && root[1] == ':')
+            {
+                root += "\\";
+            }
+            else if (root.Length == 1 && char.IsLetter(root[0]))
+            {
+                root += ":\\";
+            }
+            return root;
+        }
+
+        // 在 U 盘根目录下查找名称包含「09上课」关键字的全部文件夹，
+        // 供备份阶段一优先复制使用
+        public static List<string> FindCoursewareFolders(string drivePath)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(drivePath)) return result;
+            try
+            {
+                string root = NormalizeDriveRoot(drivePath);
+                if (!Directory.Exists(root)) return result;
+
+                string[] subDirs;
+                try { subDirs = Directory.GetDirectories(root); }
+                catch { return result; }
+
+                foreach (string dir in subDirs)
+                {
+                    string name = Path.GetFileName(dir.TrimEnd(new char[] { '\\', '/' }));
+                    if (!string.IsNullOrEmpty(name) &&
+                        name.IndexOf(COURSEWARE_FOLDER_KEYWORD, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        result.Add(dir);
+                    }
+                }
+            }
+            catch { }
+            return result;
+        }
+
         public static bool HasRickCoursewareFolder(string drivePath)
         {
             if (string.IsNullOrEmpty(drivePath)) return false;
             try
             {
-                string root = drivePath.TrimEnd(new char[] { '\\', '/' });
-                if (root.Length == 2 && root[1] == ':')
-                {
-                    root += "\\";
-                }
-                else if (root.Length == 1 && char.IsLetter(root[0]))
-                {
-                    root += ":\\";
-                }
+                string root = NormalizeDriveRoot(drivePath);
 
                 if (!Directory.Exists(root)) return false;
 
@@ -1310,6 +1356,23 @@ namespace USBAutoCopy
 
         private void ProcessUSB(string driveLetter)
         {
+            // 立即认领该设备并标记为「复制中」：
+            // 若整盘复制耗时较长，期间 U 盘枚举可能因 IsReady 瞬时为
+            // false 而短暂"消失"，监控循环会将其从 processedDevices
+            // 移除；待 U 盘重新出现时便可能误触发第二份整盘复制。
+            // 两份复制并发读写同一 U 盘会互相争抢带宽，导致 U 盘
+            // 极度卡顿、连打开 PPT 都要等很久。此处在入口原子认领，
+            // 已有复制任务在跑时直接跳过，杜绝重复并发复制。
+            lock (processedDevicesLock)
+            {
+                if (inFlightCopies.Contains(driveLetter))
+                {
+                    return;
+                }
+                processedDevices.Add(driveLetter);
+                inFlightCopies.Add(driveLetter);
+            }
+
             try
             {
                 string cleanDrive = driveLetter;
@@ -1460,19 +1523,68 @@ namespace USBAutoCopy
 
                     int totalFiles = 0;
                     int copiedFiles = 0;
+                    bool coursewareOnly = false;
+                    try { coursewareOnly = Properties.Settings.Default.CoursewareOnly; } catch { }
 
                     try
                     {
-                        // 先递归收集待复制文件清单，再统一并行写入，
-                        // 避免"复制-计数"两遍遍历 U 盘带来的双重 IO 开销。
-                        // 同时记录每个文件相对于 U 盘根目录的路径，
-                        // 保证目标目录结构与 U 盘一致（含子目录）。
-                        var filesToCopy = new List<string>();
-                        CollectCopyableFiles(cleanDrive, filesToCopy);
-                        totalFiles = filesToCopy.Count;
-                        logCallback?.Invoke($"📊 共发现 {totalFiles} 个文件，开始复制...");
+                        // ── 阶段一：优先复制「09上课」课件文件夹 ──
+                        // 课件优先落袋：U 盘插入后第一时间把课件文件夹
+                        // 完整复制到目标目录，其余文件随后在后台继续
+                        // 备份，避免整盘混序复制让用户久等
+                        var coursewareDirs = FindCoursewareFolders(cleanDrive);
+                        if (coursewareDirs.Count > 0)
+                        {
+                            var coursewareFiles = new List<string>();
+                            foreach (string dir in coursewareDirs)
+                            {
+                                CollectCopyableFiles(dir, coursewareFiles);
+                            }
 
-                        copiedFiles = ParallelCopyFiles(filesToCopy, cleanDrive, targetFolder);
+                            if (coursewareFiles.Count > 0)
+                            {
+                                var dirNames = new List<string>();
+                                foreach (string dir in coursewareDirs)
+                                {
+                                    dirNames.Add(Path.GetFileName(dir.TrimEnd(new char[] { '\\', '/' })));
+                                }
+                                logCallback?.Invoke($"⚡ 优先获取课件文件夹: {string.Join("、", dirNames.ToArray())}（共 {coursewareFiles.Count} 个文件）...");
+                                copiedFiles += ParallelCopyFiles(coursewareFiles, cleanDrive, targetFolder);
+                                logCallback?.Invoke($"✅ 课件文件夹已优先备份完成（累计 {copiedFiles} 个文件）");
+                            }
+                        }
+
+                        // ── 阶段二：继续备份 U 盘其余文件 ──
+                        // 「仅备份09上课」模式下若已找到课件文件夹则跳过；
+                        // 未找到时回退整盘备份，避免产生空备份
+                        bool skipRestPhase = coursewareOnly && coursewareDirs.Count > 0;
+                        if (!skipRestPhase)
+                        {
+                            if (coursewareOnly)
+                            {
+                                logCallback?.Invoke("⚠ 未在该 U 盘找到「09上课」课件文件夹，已回退为整盘备份");
+                            }
+                            else if (coursewareDirs.Count > 0)
+                            {
+                                logCallback?.Invoke("📦 课件已就绪，继续在后台备份 U 盘其余文件...");
+                            }
+
+                            // 先递归收集待复制文件清单，再统一并行写入，
+                            // 避免"复制-计数"两遍遍历 U 盘带来的双重 IO 开销。
+                            // 同时记录每个文件相对于 U 盘根目录的路径，
+                            // 保证目标目录结构与 U 盘一致（含子目录）。
+                            var filesToCopy = new List<string>();
+                            HashSet<string> excludeDirs = coursewareDirs.Count > 0
+                                ? new HashSet<string>(coursewareDirs, StringComparer.OrdinalIgnoreCase)
+                                : null;
+                            CollectCopyableFiles(cleanDrive, filesToCopy, excludeDirs);
+                            totalFiles = filesToCopy.Count;
+                            if (totalFiles > 0)
+                            {
+                                logCallback?.Invoke($"📊 其余文件共 {totalFiles} 个，继续复制...");
+                                copiedFiles += ParallelCopyFiles(filesToCopy, cleanDrive, targetFolder);
+                            }
+                        }
 
                         lock (processedDevicesLock)
                         {
@@ -1531,9 +1643,45 @@ namespace USBAutoCopy
             {
                 logCallback?.Invoke($"❌ 处理U盘时出错: {ex.Message}");
             }
+            finally
+            {
+                // 释放「复制中」认领标记：
+                // U 盘仍在位则保留 processedDevices 标记，避免在位期间
+                // 因枚举抖动被误判移除后重复触发复制；
+                // 已物理拔出则清除标记，使再次插入能正常触发新备份
+                lock (processedDevicesLock)
+                {
+                    inFlightCopies.Remove(driveLetter);
+                    try
+                    {
+                        if (Directory.Exists(GetPlatformDriveRoot(driveLetter)))
+                            processedDevices.Add(driveLetter);
+                        else
+                            processedDevices.Remove(driveLetter);
+                    }
+                    catch { }
+                }
+            }
         }
 
-        private void CollectCopyableFiles(string sourceDir, List<string> result)
+        // 获取设备标识对应的根路径（兼容 Windows 盘符与类 Unix 挂载点），
+        // 供 ProcessUSB 收尾时判断 U 盘是否仍在位
+        private static string GetPlatformDriveRoot(string driveLetter)
+        {
+            if (string.IsNullOrEmpty(driveLetter)) return driveLetter ?? "";
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                string t = driveLetter.TrimEnd(new char[] { '\\', '/' });
+                if (t.Length > 0 && t[t.Length - 1] != ':') t += ":";
+                return t + "\\";
+            }
+            return driveLetter;
+        }
+
+        // 递归收集待复制文件清单。
+        // excludeDirs：需要跳过的根级目录（如已优先复制的「09上课」），
+        // 避免阶段二重复复制课件文件夹
+        private void CollectCopyableFiles(string sourceDir, List<string> result, HashSet<string> excludeDirs = null)
         {
             try
             {
@@ -1569,7 +1717,10 @@ namespace USBAutoCopy
                         dirName.StartsWith("."))
                         continue;
 
-                    CollectCopyableFiles(subDir, result);
+                    if (excludeDirs != null && excludeDirs.Contains(Path.GetFullPath(subDir)))
+                        continue;
+
+                    CollectCopyableFiles(subDir, result, excludeDirs);
                 }
             }
             catch
@@ -1599,7 +1750,16 @@ namespace USBAutoCopy
                 if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
                 {
                     try { Directory.CreateDirectory(destDir); }
-                    catch { return; }
+                    catch
+                    {
+                        // 并发 Worker 可能刚创建了同一目录（竞态），
+                        // 已存在则继续复制，仅真正失败时才跳过该文件
+                        if (!Directory.Exists(destDir))
+                        {
+                            logCallback?.Invoke($"⚠ 无法创建目标目录，跳过: {Path.GetFileName(file)}");
+                            return;
+                        }
+                    }
                 }
 
                 try

@@ -1013,6 +1013,79 @@ namespace RickCourseware.Tests
                 }
             });
 
+            // 27. 「仅备份09上课」模式与课件优先备份测试
+            RunTest("USBMonitor_CoursewareOnly_PriorityBackup", () =>
+            {
+                const string filter = "20260917_083900_E__.TemporaryI";
+                string testRoot = Path.Combine(Path.GetTempPath(), "RickCompCoursewareOnly_" + Guid.NewGuid().ToString("N"));
+                string mockDrive = Path.Combine(testRoot, "Drive_Rick");
+                string backupDir = Path.Combine(testRoot, "BackupTarget");
+                Directory.CreateDirectory(testRoot);
+                Directory.CreateDirectory(mockDrive);
+                Directory.CreateDirectory(backupDir);
+
+                // 创建「09上课」课件文件夹与同级其他文件
+                string courseDir = Path.Combine(mockDrive, "09上课");
+                Directory.CreateDirectory(courseDir);
+                File.WriteAllText(Path.Combine(courseDir, "数学课件.pptx"), "数学课件内容");
+                File.WriteAllText(Path.Combine(mockDrive, "私人文件.txt"), "私人内容");
+
+                try
+                {
+                    // 1. FindCoursewareFolders 必须定位到 09上课 文件夹
+                    var found = USBMonitor.FindCoursewareFolders(mockDrive);
+                    AssertEqual(1, found.Count, "应找到 1 个课件文件夹");
+
+                    // 2. CoursewareOnly 模式：只复制 09上课，不复制其他文件
+                    Settings.Default.CoursewareOnly = true;
+                    var logs = new List<string>();
+                    var monitor = new USBMonitor(backupDir, (msg) => logs.Add(msg), null, filter);
+                    monitor.ProcessUSBAction(mockDrive);
+
+                    string[] backedDirs = Directory.GetDirectories(backupDir);
+                    Assert(backedDirs.Length > 0, "应创建备份目录");
+                    Assert(File.Exists(Path.Combine(backedDirs[0], "09上课", "数学课件.pptx")), "09上课课件必须被复制");
+                    bool otherFileCopied = false;
+                    foreach (var f in Directory.GetFiles(backedDirs[0], "*", SearchOption.AllDirectories))
+                    {
+                        if (Path.GetFileName(f) == "私人文件.txt") otherFileCopied = true;
+                    }
+                    Assert(!otherFileCopied, "CoursewareOnly 模式下 U 盘其余文件不应被复制");
+                    bool loggedPriority = false;
+                    foreach (var m in logs) { if (m.Contains("优先获取课件文件夹")) loggedPriority = true; }
+                    Assert(loggedPriority, "日志应体现课件文件夹被优先备份");
+
+                    // 3. 关闭 CoursewareOnly 后，整盘备份应同时包含课件与其他文件
+                    //    （备份目录名含秒级时间戳，连续两次备份可能落入同一目录，
+                    //    故按内容校验而非"新目录"校验）
+                    Settings.Default.CoursewareOnly = false;
+                    var logs2 = new List<string>();
+                    var monitor2 = new USBMonitor(backupDir, (msg) => logs2.Add(msg), null, filter);
+                    monitor2.ProcessUSBAction(mockDrive);
+
+                    bool loggedRest = false;
+                    foreach (var m in logs2) { if (m.Contains("其余文件") || m.Contains("继续在后台备份")) loggedRest = true; }
+                    Assert(loggedRest, "日志应体现继续备份 U 盘其余文件");
+
+                    bool foundBoth = false;
+                    foreach (var d in Directory.GetDirectories(backupDir))
+                    {
+                        if (File.Exists(Path.Combine(d, "09上课", "数学课件.pptx")) &&
+                            File.Exists(Path.Combine(d, "私人文件.txt")))
+                        {
+                            foundBoth = true;
+                            break;
+                        }
+                    }
+                    Assert(foundBoth, "整盘模式备份目录应同时包含09上课课件与U盘其余文件");
+                }
+                finally
+                {
+                    try { Settings.Default.CoursewareOnly = false; } catch { }
+                    try { Directory.Delete(testRoot, true); } catch { }
+                }
+            });
+
             // 清理测试残留文件
             try
             {
