@@ -1500,8 +1500,9 @@ namespace USBAutoCopy
             int baseLeft = 18;
             if (target == pnlMonitorView)
             {
+                int logBaseTop = (int)Math.Round(190 * (dpiScaler != null ? dpiScaler.CurrentScale : 1.0f));
                 cardConfig.Top = slide;
-                cardLog.Top = 164 + slide;
+                cardLog.Top = logBaseTop + slide;
             }
             else
             {
