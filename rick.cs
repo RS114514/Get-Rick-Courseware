@@ -1886,12 +1886,7 @@ namespace USBAutoCopy
 
         private void ChkAutoStart_CheckedChanged(object sender, EventArgs e)
         {
-            var method = appContext.GetType().GetMethod("SetAutoStart", 
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            if (method != null)
-            {
-                method.Invoke(appContext, new object[] { chkAutoStart.Checked });
-            }
+            appContext?.SetAutoStart(chkAutoStart.Checked);
         }
 
         private void ChkCoursewareOnly_CheckedChanged(object sender, EventArgs e)

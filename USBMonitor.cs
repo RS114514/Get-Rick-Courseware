@@ -31,6 +31,19 @@ namespace USBAutoCopy
         private static readonly object activeCopyLock = new object();
         private static readonly object _syncLock = new object();
 
+        // 兼容 .NET Framework 4.0–4.8 及 Mono/macOS 的平台检测，
+        // 避免引用仅在 .NET Framework 4.7.1+ 才进入 mscorlib 的 RuntimeInformation/OSPlatform
+        private static bool IsWindowsPlatform()
+        {
+            return Environment.OSVersion.Platform == PlatformID.Win32NT;
+        }
+
+        private static bool IsMacOSPlatform()
+        {
+            return Environment.OSVersion.Platform == PlatformID.MacOSX ||
+                   (Environment.OSVersion.Platform == PlatformID.Unix && Directory.Exists("/System/Library/CoreServices"));
+        }
+
         // macOS 磁盘查询缓存，防止频繁执行 diskutil 导致系统卡顿
         private static readonly Dictionary<string, MacDriveCacheEntry> _macDriveCache = new Dictionary<string, MacDriveCacheEntry>();
         private static readonly object _macCacheLock = new object();
@@ -309,7 +322,7 @@ namespace USBAutoCopy
             var drives = new HashSet<string>();
             try
             {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (IsWindowsPlatform())
                 {
                     foreach (DriveInfo drive in DriveInfo.GetDrives())
                     {
@@ -323,7 +336,7 @@ namespace USBAutoCopy
                         }
                     }
                 }
-                else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                else if (IsMacOSPlatform())
                 {
                     if (Directory.Exists("/Volumes"))
                     {
@@ -443,7 +456,7 @@ namespace USBAutoCopy
 
         public static bool IsMacUsbDrive(string path)
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            if (IsMacOSPlatform())
             {
                 return GetOrQueryMacDrive(path).IsUsb;
             }
@@ -454,7 +467,7 @@ namespace USBAutoCopy
         {
             try
             {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (IsWindowsPlatform())
                 {
                     string cleanPath = driveLetter.TrimEnd(new char[] { '\\', '/' });
                     if (cleanPath.Length > 0 && cleanPath[cleanPath.Length - 1] != ':')
@@ -520,7 +533,7 @@ namespace USBAutoCopy
         public static string GetVolumeSerial(string driveLetter)
         {
 #if WINDOWS
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (IsWindowsPlatform())
             {
                 // 优先使用 Win32 原生 API，极速且不依赖 WMI 服务
                 try
@@ -564,7 +577,7 @@ namespace USBAutoCopy
         {
             try
             {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (IsWindowsPlatform())
                 {
                     string clean = driveLetter.TrimEnd(new char[] { '\\', '/' });
                     string root = clean.EndsWith(":") ? clean + "\\" : clean + ":\\";
@@ -582,7 +595,7 @@ namespace USBAutoCopy
                     string serial = GetVolumeSerial(driveLetter);
                     return string.IsNullOrEmpty(serial) ? label : $"{label}|{serial}";
                 }
-                else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                else if (IsMacOSPlatform())
                 {
                     return GetOrQueryMacDrive(driveLetter).UniqueId;
                 }
@@ -609,7 +622,7 @@ namespace USBAutoCopy
             }
 
 #if WINDOWS
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (IsWindowsPlatform())
             {
                 try
                 {
@@ -690,7 +703,7 @@ namespace USBAutoCopy
 
             try
             {
-                var task = System.Threading.Tasks.Task.Run(() =>
+                var task = System.Threading.Tasks.Task.Factory.StartNew(() =>
                 {
                     try
                     {
@@ -1376,7 +1389,7 @@ namespace USBAutoCopy
             try
             {
                 string cleanDrive = driveLetter;
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (IsWindowsPlatform())
                 {
                     string cleanDriveTemp = driveLetter.TrimEnd(new char[] { '\\', '/' });
                     if (cleanDriveTemp.Length > 0 && cleanDriveTemp[cleanDriveTemp.Length - 1] != ':')
@@ -1401,7 +1414,7 @@ namespace USBAutoCopy
 
                 string usbName = GetUSBName(cleanDrive);
                 string driveLetterOnly = cleanDrive;
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (IsWindowsPlatform())
                 {
                     driveLetterOnly = cleanDrive.TrimEnd(new char[] { '\\' });
                 }
@@ -1434,7 +1447,7 @@ namespace USBAutoCopy
 
                 string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 string driveIdForFolder = driveLetterOnly;
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                if (IsMacOSPlatform())
                 {
                     driveIdForFolder = Path.GetFileName(driveLetterOnly);
                 }
@@ -1669,7 +1682,7 @@ namespace USBAutoCopy
         private static string GetPlatformDriveRoot(string driveLetter)
         {
             if (string.IsNullOrEmpty(driveLetter)) return driveLetter ?? "";
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (IsWindowsPlatform())
             {
                 string t = driveLetter.TrimEnd(new char[] { '\\', '/' });
                 if (t.Length > 0 && t[t.Length - 1] != ':') t += ":";
