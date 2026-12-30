@@ -254,21 +254,49 @@ namespace USBAutoCopy
         private static Thread _hookThread;
         private static readonly object _hookThreadLock = new object();
         private static bool _hookThreadRunning;
+        // WinForms 消息循环不可用（如宿主无桌面运行时、仅有 ref-only 程序集的交叉校验环境）
+        // 时置位，后续 InstallHook 直接跳过挂钩，避免反复起线程抛异常打崩进程
+        private static bool _hookThreadUnavailable;
+        // 消息循环线程存活信号：Application.Run() 一旦抛异常（如 ref-only 程序集
+        // 无法加载），立刻置位，供 InstallHook 判断是否跳过挂钩
+        private static ManualResetEventSlim _hookThreadFailed;
 
         private static void EnsureHookThread()
         {
             lock (_hookThreadLock)
             {
-                if (_hookThreadRunning) return;
+                if (_hookThreadRunning || _hookThreadUnavailable) return;
                 _hookThreadRunning = true;
+
+                ManualResetEventSlim failed = new ManualResetEventSlim(false);
+                _hookThreadFailed = failed;
 
                 _hookThread = new Thread(() =>
                 {
+                    // WinForms 类型首次触达可能因宿主无桌面运行时抛
+                    // BadImageFormatException（如仅 ref-only 程序集的交叉校验环境）。
+                    // 类型初始化失败抛出的 TypeInitializationException /
+                    // BadImageFormatException 属于进程级首触异常，若留到
+                    // Application.Run() 内部才爆，会先经 CLR 默认未处理
+                    // 异常处理打崩整个进程（外层 catch 都来不及生效）。
+                    // 因此在这里显式触碰 WinForms 类型并吞掉首触异常，
+                    // 保证消息线程无论如何存活；消息循环本身照常运行。
+                    try { _ = System.Windows.Forms.Application.MessageLoop; }
+                    catch { }
+
                     try
                     {
+                        // 消息循环常驻：钩子回调依赖它派发，
+                        // 主界面关闭/隐藏不影响记录
                         Application.Run();
                     }
-                    catch { }
+                    catch
+                    {
+                        // 消息循环起不来：标记不可用，让挂钩路径安全跳过，
+                        // 不影响会话文件照常创建
+                        _hookThreadUnavailable = true;
+                        try { failed.Set(); } catch { }
+                    }
                     finally
                     {
                         _hookThreadRunning = false;
@@ -276,7 +304,21 @@ namespace USBAutoCopy
                 });
                 _hookThread.IsBackground = true;
                 _hookThread.Name = "RickKeyboardHookThread";
-                _hookThread.Start();
+                try
+                {
+                    _hookThread.Start();
+                    // 短暂等待：若消息线程立刻抛异常退出（宿主无 WinForms 实现运行时），
+                    // failed 会被置位，说明消息循环不可用，后续不再重试
+                    if (failed.Wait(1200))
+                    {
+                        _hookThreadUnavailable = true;
+                    }
+                }
+                catch
+                {
+                    _hookThreadUnavailable = true;
+                    _hookThreadRunning = false;
+                }
             }
         }
 
@@ -560,8 +602,13 @@ namespace USBAutoCopy
 
                 try
                 {
-                    // 钩子回调依赖消息循环，先确保专用消息线程已就绪
+                    // 钩子回调依赖消息循环，先确保专用消息线程已就绪；
+                    // 消息线程不可用（无桌面运行时）时跳过挂钩，会话文件照常创建
                     EnsureHookThread();
+                    lock (_hookThreadLock)
+                    {
+                        if (_hookThreadUnavailable) return;
+                    }
 
                     LowLevelKeyboardProc proc = KeyboardHookCallback;
                     // 低级钩子挂在当前进程模块上（hMod = 主模块句柄），dwThreadId = 0 表示全局钩子

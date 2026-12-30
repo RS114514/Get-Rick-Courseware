@@ -1,10 +1,20 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <!-- 允许在 macOS/Linux 上交叉编译 Windows 目标（本机与 CI 通用） -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- rick.cs 内含 assembly 特性，避免与自动生成的 AssemblyInfo 重复 (CS0579) -->
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- 测试入口：RunMonoTests.Program.Main（控制台套件，不触碰 WinForms 运行时） -->
+    <StartupObject>RickCourseware.Tests.Program</StartupObject>
+    <!-- 主工程 DefineConstants 定义 WINDOWS，测试工程须保持一致，
+         否则 KeyboardLogger/USBMonitor 编译进 #else 桩分支，
+         测试 #27/#29 直接引用真实 KeyboardLogger 时 CS0103 -->
+    <DefineConstants>$(DefineConstants);WINDOWS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -13,6 +23,25 @@
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
     <PackageReference Include="System.Management" Version="9.0.0" />
+    <!-- WinForms 引用程序集（仅编译期）：Windows 上用 SDK 自带 ref 包，
+         非 Windows 交叉编译时直接指向 nuget 缓存中的 8.0.11 ref 包。
+         System.Drawing / Forms.Primitives 为类型转发目标程序集，须一并引用。 -->
+    <Reference Include="System.Windows.Forms">
+      <HintPath Condition="'$(OS)'=='Windows_NT'">$(NetCoreRoot)packs\Microsoft.WindowsDesktop.App.Ref\8.0.11\ref\net8.0\System.Windows.Forms.dll</HintPath>
+      <HintPath Condition="'$(OS)'!='Windows_NT'">$(NuGetPackageRoot)microsoft.windowsdesktop.app.ref/8.0.11/ref/net8.0/System.Windows.Forms.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Windows.Forms.Primitives">
+      <HintPath Condition="'$(OS)'=='Windows_NT'">$(NetCoreRoot)packs\Microsoft.WindowsDesktop.App.Ref\8.0.11\ref\net8.0\System.Windows.Forms.Primitives.dll</HintPath>
+      <HintPath Condition="'$(OS)'!='Windows_NT'">$(NuGetPackageRoot)microsoft.windowsdesktop.app.ref/8.0.11/ref/net8.0/System.Windows.Forms.Primitives.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Drawing">
+      <HintPath Condition="'$(OS)'=='Windows_NT'">$(NetCoreRoot)packs\Microsoft.WindowsDesktop.App.Ref\8.0.11\ref\net8.0\System.Drawing.dll</HintPath>
+      <HintPath Condition="'$(OS)'!='Windows_NT'">$(NuGetPackageRoot)microsoft.windowsdesktop.app.ref/8.0.11/ref/net8.0/System.Drawing.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Drawing.Common">
+      <HintPath Condition="'$(OS)'=='Windows_NT'">$(NetCoreRoot)packs\Microsoft.WindowsDesktop.App.Ref\8.0.11\ref\net8.0\System.Drawing.Common.dll</HintPath>
+      <HintPath Condition="'$(OS)'!='Windows_NT'">$(NuGetPackageRoot)microsoft.windowsdesktop.app.ref/8.0.11/ref/net8.0/System.Drawing.Common.dll</HintPath>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>
@@ -20,10 +49,20 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\rick.cs" Link="rick.cs" />
+    <Compile Include="..\KeyboardLogger.cs" Link="KeyboardLogger.cs" />
     <Compile Include="..\USBMonitor.cs" Link="USBMonitor.cs" />
     <Compile Include="..\Settings.cs" Link="Settings.cs" />
     <Compile Include="..\BackupHistory.cs" Link="BackupHistory.cs" />
-    <Compile Include="..\KeyboardLogger.cs" Link="KeyboardLogger.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 随附 runtimeconfig.json 覆盖 SDK 生成的版本：macOS/Linux 交叉校验
+         环境没有可用的 WindowsDesktop.App 共享框架，SDK 生成的版本声明了
+         它，hostfxr 会直接判定 "No frameworks were found" 退出。
+         随附版本只声明 Microsoft.NETCore.App，WinForms 实现 DLL 由
+         run-tests.sh 从 nuget 缓存拷入输出目录供应用本地解析。 -->
+    <Content Include="RickCourseware.Tests.runtimeconfig.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>
 
 </Project>
