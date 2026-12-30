@@ -34,13 +34,16 @@ jobs:
         name: Rick-Release
         path: |
           publish-win/Rick.exe
+          publish-win/Rick-Special.exe
           publish-win/Rick_专版.exe
 
     - name: Release Binaries
       uses: softprops/action-gh-release@v2
       if: startsWith(github.ref, 'refs/tags/')
       with:
-        files: publish-win/Rick.exe
+        files: |
+          publish-win/Rick.exe
+          publish-win/Rick-Special.exe
         overwrite_files: true
         generate_release_notes: true
       env:
