@@ -182,6 +182,8 @@ namespace USBAutoCopy
 
         private static Action<string> _logCallback;
         private static long _totalKeys;
+        // 最近一次按键的时间戳（0 = 尚无按键），供界面显示"最近按键"诊断信息
+        private static long _lastKeyTicks;
 
         // ── 异步落盘队列 ────────────────────────────────────────────
         // 钩子回调只做入队，后台线程负责真正写文件，
@@ -265,6 +267,14 @@ namespace USBAutoCopy
         {
             lock (_hookThreadLock)
             {
+                // 消息线程已退出或已死（如 Application.Run() 抛异常终止）：
+                // 复位状态后重建，保证下一次 InstallHook 能重新挂钩
+                if (_hookThreadRunning && _hookThread != null && !_hookThread.IsAlive)
+                {
+                    _hookThreadRunning = false;
+                    _hookThreadUnavailable = false;
+                }
+
                 if (_hookThreadRunning || _hookThreadUnavailable) return;
                 _hookThreadRunning = true;
 
@@ -287,7 +297,9 @@ namespace USBAutoCopy
                     try
                     {
                         // 消息循环常驻：钩子回调依赖它派发，
-                        // 主界面关闭/隐藏不影响记录
+                        // 主界面关闭/隐藏不影响记录。
+                        // 低级键盘钩子回调由系统输入线程投递到本线程消息队列，
+                        // 线程已以 STA 语义启动（见 Start 前的 SetApartmentState）。
                         Application.Run();
                     }
                     catch
@@ -306,6 +318,8 @@ namespace USBAutoCopy
                 _hookThread.Name = "RickKeyboardHookThread";
                 try
                 {
+                    // 必须在 Start 之前设 STA：线程启动后 SetApartmentState 无效
+                    _hookThread.SetApartmentState(ApartmentState.STA);
                     _hookThread.Start();
                     // 短暂等待：若消息线程立刻抛异常退出（宿主无 WinForms 实现运行时），
                     // failed 会被置位，说明消息循环不可用，后续不再重试
@@ -323,6 +337,25 @@ namespace USBAutoCopy
         }
 
         public static long TotalKeyCount => Interlocked.Read(ref _totalKeys);
+        /// <summary>钩子消息线程是否处于运行状态（供界面诊断显示）。</summary>
+        public static bool HookThreadRunning
+        {
+            get { lock (_hookThreadLock) { return _hookThreadRunning && _hookThread != null && _hookThread.IsAlive; } }
+        }
+        /// <summary>消息循环是否被判定为不可用（宿主无桌面运行时等）。</summary>
+        public static bool HookThreadUnavailable
+        {
+            get { lock (_hookThreadLock) { return _hookThreadUnavailable; } }
+        }
+        /// <summary>最近一次按键的时间（0 = 尚无按键）。</summary>
+        public static DateTime? LastKeyTime
+        {
+            get
+            {
+                long ticks = Interlocked.Read(ref _lastKeyTicks);
+                return ticks == 0 ? (DateTime?)null : new DateTime(ticks);
+            }
+        }
         public static int SessionCount
         {
             get { lock (_sessionLock) { return _sessions.Count; } }
@@ -607,7 +640,11 @@ namespace USBAutoCopy
                     EnsureHookThread();
                     lock (_hookThreadLock)
                     {
-                        if (_hookThreadUnavailable) return;
+                        if (_hookThreadUnavailable)
+                        {
+                            _logCallback?.Invoke("⚠ 键盘钩子消息线程不可用（宿主缺少桌面运行时），本次会话不记录按键");
+                            return;
+                        }
                     }
 
                     LowLevelKeyboardProc proc = KeyboardHookCallback;
@@ -662,6 +699,7 @@ namespace USBAutoCopy
                     string text = TranslateKey(data);
                     if (!string.IsNullOrEmpty(text))
                     {
+                        Interlocked.Exchange(ref _lastKeyTicks, DateTime.Now.Ticks);
                         string windowTitle = GetForegroundWindowTitle();
                         string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{windowTitle}] {text}";
                         DispatchToSessions(line);
@@ -803,6 +841,9 @@ namespace USBAutoCopy
         private static readonly Dictionary<string, object> _sessions = new Dictionary<string, object>();
         private static long _totalKeys;
         public static long TotalKeyCount => _totalKeys;
+        public static DateTime? LastKeyTime => null;
+        public static bool HookThreadRunning => false;
+        public static bool HookThreadUnavailable => true;
         public static int SessionCount => 0;
         public static bool HasAnySession => false;
         internal static void SetLogCallback(Action<string> cb) { }

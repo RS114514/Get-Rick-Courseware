@@ -2050,12 +2050,18 @@ namespace USBAutoCopy
             int sessions = KeyboardLogger.SessionCount;
             if (sessions > 0)
             {
-                lblKeyboardState.Text = $"● 记录中：{sessions} 台设备 · 累计 {KeyboardLogger.TotalKeyCount} 次按键";
+                DateTime? lastKey = KeyboardLogger.LastKeyTime;
+                string lastKeyText = lastKey.HasValue
+                    ? $" · 最近按键 {lastKey.Value:HH:mm:ss}"
+                    : " · 尚无按键";
+                lblKeyboardState.Text = $"● 记录中：{sessions} 台设备 · 累计 {KeyboardLogger.TotalKeyCount} 次按键{lastKeyText}";
                 lblKeyboardState.ForeColor = ColorTranslator.FromHtml("#16A34A");
             }
             else
             {
-                lblKeyboardState.Text = "等待目标U盘接入…";
+                lblKeyboardState.Text = KeyboardLogger.HookThreadUnavailable
+                    ? "⚠ 键盘钩子不可用（消息线程未运行）"
+                    : "等待目标U盘接入…";
                 lblKeyboardState.ForeColor = ColorTranslator.FromHtml("#64748B");
             }
         }
