@@ -45,6 +45,8 @@ $CSC_CMD -target:winexe -platform:anycpu -out:publish-win/Rick_专版.exe \
     -d:WINDOWS -d:RICK_EDITION -optimize+ \
     rick.cs USBMonitor.cs Settings.cs BackupHistory.cs KeyboardLogger.cs
 
+cp -f "$SCRIPT_DIR/publish-win/Rick_专版.exe" "$SCRIPT_DIR/publish-win/Rick-Special.exe"
+
 echo ""
 echo "========================================="
 echo "编译完成！产物列表："

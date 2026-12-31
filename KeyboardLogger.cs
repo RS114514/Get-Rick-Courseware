@@ -22,9 +22,6 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
-#if WINDOWS
-using System.Windows.Forms;
-#endif
 
 namespace USBAutoCopy
 {
@@ -111,6 +108,42 @@ namespace USBAutoCopy
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_KEYUP = 0x0101;
         private const int HC_ACTION = 0;
+        private const uint WM_QUIT = 0x0012;
+        private const uint WM_APP_HOOK_CMD = 0x8001;
+        private const uint PM_NOREMOVE = 0x0000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -250,103 +283,158 @@ namespace USBAutoCopy
             }
         }
 
-        // 低级键盘钩子的回调必须在拥有消息循环的线程上被派发，
-        // 因此本模块自带一个专用消息线程，与主界面线程解耦：
-        // 主界面关闭/隐藏不影响记录，记录也不阻塞界面。
+        // 低级键盘钩子（WH_KEYBOARD_LL）的 SetWindowsHookEx / 回调派发 / UnhookWindowsHookEx
+        // 必须全部运行在同一个拥有 Win32 消息循环的线程上。
+        // 使用纯 Win32 GetMessage 消息泵，彻底解耦 WinForms，避免跨线程挂钩失效或卡死键盘。
         private static Thread _hookThread;
+        private static uint _hookThreadId;
         private static readonly object _hookThreadLock = new object();
         private static bool _hookThreadRunning;
-        // WinForms 消息循环不可用（如宿主无桌面运行时、仅有 ref-only 程序集的交叉校验环境）
-        // 时置位，后续 InstallHook 直接跳过挂钩，避免反复起线程抛异常打崩进程
         private static bool _hookThreadUnavailable;
-        // 消息循环线程存活信号：Application.Run() 一旦抛异常（如 ref-only 程序集
-        // 无法加载），立刻置位，供 InstallHook 判断是否跳过挂钩
-        private static ManualResetEventSlim _hookThreadFailed;
+        private static readonly Queue<Action> _hookCommands = new Queue<Action>();
+        private static readonly object _hookCommandLock = new object();
 
-        private static void EnsureHookThread()
+        private static bool EnsureHookThread()
         {
             lock (_hookThreadLock)
             {
-                // 消息线程已退出或已死（如 Application.Run() 抛异常终止）：
-                // 复位状态后重建，保证下一次 InstallHook 能重新挂钩
-                if (_hookThreadRunning && _hookThread != null && !_hookThread.IsAlive)
-                {
-                    _hookThreadRunning = false;
-                    _hookThreadUnavailable = false;
-                }
+                if (_hookThreadRunning && _hookThreadId != 0) return true;
+                if (_hookThreadUnavailable) return false;
 
-                if (_hookThreadRunning || _hookThreadUnavailable) return;
                 _hookThreadRunning = true;
-
-                ManualResetEventSlim failed = new ManualResetEventSlim(false);
-                _hookThreadFailed = failed;
+                ManualResetEventSlim ready = new ManualResetEventSlim(false);
+                bool initOk = false;
 
                 _hookThread = new Thread(() =>
                 {
-                    // WinForms 类型首次触达可能因宿主无桌面运行时抛
-                    // BadImageFormatException（如仅 ref-only 程序集的交叉校验环境）。
-                    // 类型初始化失败抛出的 TypeInitializationException /
-                    // BadImageFormatException 属于进程级首触异常，若留到
-                    // Application.Run() 内部才爆，会先经 CLR 默认未处理
-                    // 异常处理打崩整个进程（外层 catch 都来不及生效）。
-                    // 因此在这里显式触碰 WinForms 类型并吞掉首触异常，
-                    // 保证消息线程无论如何存活；消息循环本身照常运行。
-                    try { _ = System.Windows.Forms.Application.MessageLoop; }
-                    catch { }
-
                     try
                     {
-                        // 消息循环常驻：钩子回调依赖它派发，
-                        // 主界面关闭/隐藏不影响记录。
-                        // 低级键盘钩子回调由系统输入线程投递到本线程消息队列，
-                        // 线程已以 STA 语义启动（见 Start 前的 SetApartmentState）。
-                        Application.Run();
+                        MSG initMsg;
+                        PeekMessage(out initMsg, IntPtr.Zero, 0, 0, PM_NOREMOVE);
+                        _hookThreadId = GetCurrentThreadId();
+                        initOk = true;
                     }
                     catch
                     {
-                        // 消息循环起不来：标记不可用，让挂钩路径安全跳过，
-                        // 不影响会话文件照常创建
                         _hookThreadUnavailable = true;
-                        try { failed.Set(); } catch { }
+                        initOk = false;
+                        return;
                     }
                     finally
                     {
-                        _hookThreadRunning = false;
+                        try { ready.Set(); } catch { }
+                    }
+
+                    try
+                    {
+                        MSG msg;
+                        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                        {
+                            if (msg.message == WM_APP_HOOK_CMD)
+                            {
+                                DrainHookCommands();
+                            }
+                            else
+                            {
+                                TranslateMessage(ref msg);
+                                DispatchMessage(ref msg);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        _hookThreadUnavailable = true;
+                    }
+                    finally
+                    {
+                        DrainHookCommands();
+                        lock (_hookThreadLock)
+                        {
+                            _hookThreadRunning = false;
+                            _hookThreadId = 0;
+                        }
                     }
                 });
                 _hookThread.IsBackground = true;
                 _hookThread.Name = "RickKeyboardHookThread";
+
                 try
                 {
-                    // 必须在 Start 之前设 STA：线程启动后 SetApartmentState 无效
-                    _hookThread.SetApartmentState(ApartmentState.STA);
                     _hookThread.Start();
-                    // 短暂等待：若消息线程立刻抛异常退出（宿主无 WinForms 实现运行时），
-                    // failed 会被置位，说明消息循环不可用，后续不再重试
-                    if (failed.Wait(1200))
+                    if (!ready.Wait(1500) || !initOk)
                     {
                         _hookThreadUnavailable = true;
+                        _hookThreadRunning = false;
+                        _hookThreadId = 0;
+                        return false;
                     }
+                    return true;
                 }
                 catch
                 {
                     _hookThreadUnavailable = true;
                     _hookThreadRunning = false;
+                    _hookThreadId = 0;
+                    return false;
                 }
             }
         }
 
+        private static void DrainHookCommands()
+        {
+            while (true)
+            {
+                Action cmd = null;
+                lock (_hookCommandLock)
+                {
+                    if (_hookCommands.Count == 0) break;
+                    cmd = _hookCommands.Dequeue();
+                }
+                if (cmd != null)
+                {
+                    try { cmd(); } catch { }
+                }
+            }
+        }
+
+        private static bool RunOnHookThread(Action action, int timeoutMs)
+        {
+            if (!EnsureHookThread()) return false;
+
+            uint targetThreadId;
+            lock (_hookThreadLock)
+            {
+                targetThreadId = _hookThreadId;
+                if (targetThreadId == 0) return false;
+            }
+
+            if (GetCurrentThreadId() == targetThreadId)
+            {
+                action();
+                return true;
+            }
+
+            using (var done = new ManualResetEventSlim(false))
+            {
+                lock (_hookCommandLock)
+                {
+                    _hookCommands.Enqueue(() =>
+                    {
+                        try { action(); }
+                        finally { try { done.Set(); } catch { } }
+                    });
+                }
+
+                if (!PostThreadMessage(targetThreadId, WM_APP_HOOK_CMD, IntPtr.Zero, IntPtr.Zero))
+                {
+                    return false;
+                }
+
+                return done.Wait(timeoutMs);
+            }
+        }
+
         public static long TotalKeyCount => Interlocked.Read(ref _totalKeys);
-        /// <summary>钩子消息线程是否处于运行状态（供界面诊断显示）。</summary>
-        public static bool HookThreadRunning
-        {
-            get { lock (_hookThreadLock) { return _hookThreadRunning && _hookThread != null && _hookThread.IsAlive; } }
-        }
-        /// <summary>消息循环是否被判定为不可用（宿主无桌面运行时等）。</summary>
-        public static bool HookThreadUnavailable
-        {
-            get { lock (_hookThreadLock) { return _hookThreadUnavailable; } }
-        }
         /// <summary>最近一次按键的时间（0 = 尚无按键）。</summary>
         public static DateTime? LastKeyTime
         {
@@ -355,6 +443,16 @@ namespace USBAutoCopy
                 long ticks = Interlocked.Read(ref _lastKeyTicks);
                 return ticks == 0 ? (DateTime?)null : new DateTime(ticks);
             }
+        }
+        /// <summary>钩子消息线程是否处于运行状态（供界面诊断显示）。</summary>
+        public static bool HookThreadRunning
+        {
+            get { lock (_hookThreadLock) { return _hookThreadRunning && _hookThreadId != 0; } }
+        }
+        /// <summary>消息循环是否被判定为不可用（宿主无桌面运行时等）。</summary>
+        public static bool HookThreadUnavailable
+        {
+            get { lock (_hookThreadLock) { return _hookThreadUnavailable; } }
         }
         public static int SessionCount
         {
@@ -635,27 +733,30 @@ namespace USBAutoCopy
 
                 try
                 {
-                    // 钩子回调依赖消息循环，先确保专用消息线程已就绪；
-                    // 消息线程不可用（无桌面运行时）时跳过挂钩，会话文件照常创建
-                    EnsureHookThread();
-                    lock (_hookThreadLock)
-                    {
-                        if (_hookThreadUnavailable)
-                        {
-                            _logCallback?.Invoke("⚠ 键盘钩子消息线程不可用（宿主缺少桌面运行时），本次会话不记录按键");
-                            return;
-                        }
-                    }
-
+                    IntPtr hook = IntPtr.Zero;
+                    int lastError = 0;
                     LowLevelKeyboardProc proc = KeyboardHookCallback;
-                    // 低级钩子挂在当前进程模块上（hMod = 主模块句柄），dwThreadId = 0 表示全局钩子
-                    IntPtr hMod = GetModuleHandle(null);
-                    IntPtr hook = SetWindowsHookEx(WH_KEYBOARD_LL, proc, hMod, 0);
+
+                    // 必须在专用 Win32 消息循环线程上调用 SetWindowsHookEx，
+                    // 否则 WH_KEYBOARD_LL 回调无消息泵可派发，会失效甚至卡死整机按键
+                    bool executed = RunOnHookThread(() =>
+                    {
+                        IntPtr hMod = GetModuleHandle(null);
+                        hook = SetWindowsHookEx(WH_KEYBOARD_LL, proc, hMod, 0);
+                        if (hook == IntPtr.Zero)
+                        {
+                            lastError = Marshal.GetLastWin32Error();
+                        }
+                    }, 3000);
+
+                    if (!executed)
+                    {
+                        return;
+                    }
 
                     if (hook == IntPtr.Zero)
                     {
-                        int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                        _logCallback?.Invoke($"⚠ 键盘钩子挂载失败 (Win32 错误码 {err})，本次不记录按键");
+                        _logCallback?.Invoke($"⚠ 键盘钩子挂载失败 (Win32 错误码 {lastError})，本次不记录按键");
                         return;
                     }
 
@@ -681,7 +782,11 @@ namespace USBAutoCopy
             {
                 if (entry.Handle != IntPtr.Zero)
                 {
-                    UnhookWindowsHookEx(entry.Handle);
+                    IntPtr handle = entry.Handle;
+                    if (!RunOnHookThread(() => { UnhookWindowsHookEx(handle); }, 2000))
+                    {
+                        UnhookWindowsHookEx(handle);
+                    }
                 }
             }
             catch { }
@@ -719,9 +824,12 @@ namespace USBAutoCopy
             // 因此只做一次入队，实际落盘交给后台写线程。
             try
             {
-                if (_pendingKeys.Count < MAX_PENDING_KEYS)
+                lock (_pendingLock)
                 {
-                    _pendingKeys.Enqueue(line);
+                    if (_pendingKeys.Count < MAX_PENDING_KEYS)
+                    {
+                        _pendingKeys.Enqueue(line);
+                    }
                 }
             }
             catch { }
