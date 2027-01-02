@@ -9,9 +9,9 @@
      <EnableWindowsTargeting>true</EnableWindowsTargeting>
      <AssemblyName>获取Rick课件</AssemblyName>
      <RootNamespace>USBAutoCopy</RootNamespace>
-     <Version>3.2.0</Version>
-     <FileVersion>3.2.0.0</FileVersion>
-     <AssemblyVersion>3.2.0.0</AssemblyVersion>
+     <Version>3.2.1</Version>
+     <FileVersion>3.2.1.0</FileVersion>
+     <AssemblyVersion>3.2.1.0</AssemblyVersion>
      <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
      <Product>获取Rick课件</Product>
      <Company>RS基金会</Company>

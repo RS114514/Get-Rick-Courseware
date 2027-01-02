@@ -15,8 +15,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("获取Rick课件")]
 [assembly: AssemblyProduct("获取Rick课件")]
 [assembly: AssemblyCompany("RS基金会")]
-[assembly: AssemblyVersion("3.2.0.0")]
-[assembly: AssemblyFileVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.2.1.0")]
+[assembly: AssemblyFileVersion("3.2.1.0")]
 
 namespace USBAutoCopy
 {

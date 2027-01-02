@@ -192,7 +192,10 @@ namespace USBAutoCopy
         private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetKeyboardState(byte[] lpKeyState);
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        private static extern short GetKeyState(int vKey);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int ToUnicode(uint wVirtKey, uint wScanCode, byte[] lpKeyState,
@@ -217,6 +220,9 @@ namespace USBAutoCopy
         private static long _totalKeys;
         // 最近一次按键的时间戳（0 = 尚无按键），供界面显示"最近按键"诊断信息
         private static long _lastKeyTicks;
+        // 大小写 / 小键盘锁定状态：低级钩子线程里 GetKeyState 不可靠，自己跟踪
+        private static volatile bool _capsLockOn;
+        private static volatile bool _numLockOn;
 
         // ── 异步落盘队列 ────────────────────────────────────────────
         // 钩子回调只做入队，后台线程负责真正写文件，
@@ -312,6 +318,13 @@ namespace USBAutoCopy
                         MSG initMsg;
                         PeekMessage(out initMsg, IntPtr.Zero, 0, 0, PM_NOREMOVE);
                         _hookThreadId = GetCurrentThreadId();
+                        try
+                        {
+                            // 钩子线程刚建好消息队列，先读一次锁定键的初始状态
+                            _capsLockOn = (GetKeyState(0x14) & 0x0001) != 0;
+                            _numLockOn = (GetKeyState(0x90) & 0x0001) != 0;
+                        }
+                        catch { }
                         initOk = true;
                     }
                     catch
@@ -801,6 +814,10 @@ namespace USBAutoCopy
                 {
                     var data = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
 
+                    // 锁定键状态自己跟踪（低级钩子线程里 GetKeyState 不可靠）
+                    if (data.vkCode == 0x14) _capsLockOn = !_capsLockOn;
+                    else if (data.vkCode == 0x90) _numLockOn = !_numLockOn;
+
                     string text = TranslateKey(data);
                     if (!string.IsNullOrEmpty(text))
                     {
@@ -838,41 +855,100 @@ namespace USBAutoCopy
         }
 
         /// <summary>
-        /// 把扫描码/虚拟键码翻译成可读文本：特殊键输出语义化标签，
-        /// 普通字符键走 ToUnicode 还原真实输入内容。
+        /// 把虚拟键码翻译成人类可读文本（绝不输出 [VK:数字]）：
+        ///  1) 修饰键 / 功能键 → 语义化标签（[左Ctrl] [Enter] [←] ...）；
+        ///  2) Ctrl/Alt/Win 组合 → 可读快捷键（[Ctrl+C] [Alt+Tab]）而不是不可见控制字符；
+        ///  3) 普通字符键 → 自建键盘状态 + ToUnicode 还原真实输入字符（a / A / 中 / 1 ...）；
+        ///  4) 兜底 → 可读键名表格（KeyName）。
+        /// 说明：钩子线程是独立线程，GetKeyboardState 拿到的是线程局部状态（恒为 0），
+        /// 因此这里改用 GetAsyncKeyState 读取全局按键状态后手工组装 ToUnicode 需要的状态数组。
         /// </summary>
         private static string TranslateKey(KBDLLHOOKSTRUCT data)
         {
-            string special = MapSpecialKey(data.vkCode);
+            uint vk = data.vkCode;
+            bool extended = (data.flags & 0x01) != 0;
+
+            string special = MapSpecialKey(vk, extended);
             if (special != null) return special;
+
+            bool shift = IsKeyDown(0xA0) || IsKeyDown(0xA1) || IsKeyDown(0x10);
+            bool ctrl = IsKeyDown(0xA2) || IsKeyDown(0xA3) || IsKeyDown(0x11);
+            bool alt = IsKeyDown(0xA4) || IsKeyDown(0xA5) || IsKeyDown(0x12);
+            bool win = IsKeyDown(0x5B) || IsKeyDown(0x5C);
+
+            // 快捷键组合：输出可读组合，避免 Ctrl+字母产生不可见控制字符
+            if (ctrl || alt || win)
+            {
+                var sb = new StringBuilder();
+                if (ctrl) sb.Append("Ctrl+");
+                if (alt) sb.Append("Alt+");
+                if (shift) sb.Append("Shift+");
+                if (win) sb.Append("Win+");
+                sb.Append(KeyName(vk, extended));
+                return "[" + sb.ToString() + "]";
+            }
 
             try
             {
-                byte[] keyState = new byte[256];
-                GetKeyboardState(keyState);
+                byte[] keyState = BuildKeyState(shift);
                 char[] buffer = new char[4];
-                int result = ToUnicode(data.vkCode, data.scanCode, keyState, buffer, 4, 0);
+                int result = ToUnicode(vk, data.scanCode, keyState, buffer, 4, 0);
                 if (result > 0)
                 {
                     string s = new string(buffer, 0, result);
-                    if (!string.IsNullOrEmpty(s)) return s;
+                    if (!string.IsNullOrEmpty(s) && !char.IsControl(s[0])) return s;
+                }
+                else if (result < 0)
+                {
+                    // 死键（组合音标）：本身没有独立字符，但仍记录一次按键
+                    return "[死键]";
                 }
             }
             catch { }
 
-            return $"[VK:{data.vkCode}]";
+            return "[" + KeyName(vk, extended) + "]";
         }
 
-        private static string MapSpecialKey(uint vk)
+        private static bool IsKeyDown(int vk)
+        {
+            try { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+            catch { return false; }
+        }
+
+        /// <summary>手工组装 ToUnicode 所需的键盘状态数组（按下位 0x80，锁定位 0x01）。</summary>
+        private static byte[] BuildKeyState(bool shift)
+        {
+            byte[] state = new byte[256];
+            if (shift)
+            {
+                state[0x10] = 0x80;   // VK_SHIFT
+                state[0xA0] = 0x80;   // VK_LSHIFT
+            }
+            if (_capsLockOn) state[0x14] = 0x01;  // VK_CAPITAL 锁定
+            if (_numLockOn) state[0x90] = 0x01;   // VK_NUMLOCK 锁定
+            return state;
+        }
+
+        private static string MapSpecialKey(uint vk, bool extended)
         {
             switch (vk)
             {
-                case 0x08: return "[BackSpace]";
-                case 0x09: return "[Tab]";
-                case 0x0D: return "[Enter]";
+                // 修饰键：左右分开标注，方便人工阅读
+                case 0xA0: return "[左Shift]";
+                case 0xA1: return "[右Shift]";
+                case 0xA2: return "[左Ctrl]";
+                case 0xA3: return "[右Ctrl]";
+                case 0xA4: return "[左Alt]";
+                case 0xA5: return "[右Alt]";
                 case 0x10: return "[Shift]";
                 case 0x11: return "[Ctrl]";
                 case 0x12: return "[Alt]";
+                case 0x5B: return "[左Win]";
+                case 0x5C: return "[右Win]";
+
+                case 0x08: return "[BackSpace]";
+                case 0x09: return "[Tab]";
+                case 0x0D: return extended ? "[NumPadEnter]" : "[Enter]";
                 case 0x14: return "[CapsLock]";
                 case 0x1B: return "[Esc]";
                 case 0x20: return "[Space]";
@@ -885,11 +961,12 @@ namespace USBAutoCopy
                 case 0x27: return "[→]";
                 case 0x28: return "[↓]";
                 case 0x2C: return "[PrtSc]";
-                case 0x2D: return "[Del]";
+                case 0x2D: return "[Insert]";
                 case 0x2E: return "[Delete]";
-                case 0x5B: case 0x5C: return "[Win]";
                 case 0x5D: return "[Menu]";
                 case 0x5F: return "[Sleep]";
+                case 0x90: return "[NumLock]";
+                case 0x91: return "[ScrollLock]";
                 case 0x6A: return "[NumPad*]";
                 case 0x6B: return "[NumPad+]";
                 case 0x6D: return "[NumPad-]";
@@ -897,8 +974,88 @@ namespace USBAutoCopy
                 case 0x6F: return "[NumPad/]";
                 default:
                     if (vk >= 0x70 && vk <= 0x87) return $"[F{vk - 0x6F}]";
-                    if (vk >= 0x25 && vk <= 0x28) return $"[Arrow:{vk}]";
                     return null;
+            }
+        }
+
+        /// <summary>可读键名，专供快捷键组合与兜底显示，保证任何按键都不会输出裸编号。</summary>
+        private static string KeyName(uint vk, bool extended)
+        {
+            if (vk >= 0x30 && vk <= 0x39) return ((char)vk).ToString();   // 0-9
+            if (vk >= 0x41 && vk <= 0x5A) return ((char)vk).ToString();   // A-Z
+            if (vk >= 0x60 && vk <= 0x69) return "Num" + (vk - 0x60);     // 小键盘数字
+            if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);       // F1-F24
+            switch (vk)
+            {
+                case 0x20: return "Space";
+                case 0x08: return "BackSpace";
+                case 0x09: return "Tab";
+                case 0x0D: return extended ? "NumPadEnter" : "Enter";
+                case 0x1B: return "Esc";
+                case 0x14: return "CapsLock";
+                case 0x90: return "NumLock";
+                case 0x91: return "ScrollLock";
+                case 0x21: return "PageUp";
+                case 0x22: return "PageDown";
+                case 0x23: return "End";
+                case 0x24: return "Home";
+                case 0x25: return "←";
+                case 0x26: return "↑";
+                case 0x27: return "→";
+                case 0x28: return "↓";
+                case 0x2C: return "PrtSc";
+                case 0x2D: return "Insert";
+                case 0x2E: return "Delete";
+                case 0x5B: case 0x5C: return "Win";
+                case 0x5D: return "Menu";
+                case 0x5F: return "Sleep";
+                case 0x6A: return "NumPad*";
+                case 0x6B: return "NumPad+";
+                case 0x6C: case 0x6D: return "NumPad-";
+                case 0x6E: return "NumPad.";
+                case 0x6F: return "NumPad/";
+                // 主键盘符号键（美式布局）
+                case 0xBA: return ";";
+                case 0xBB: return "=";
+                case 0xBC: return ",";
+                case 0xBD: return "-";
+                case 0xBE: return ".";
+                case 0xBF: return "/";
+                case 0xC0: return "`";
+                case 0xDB: return "[";
+                case 0xDC: return "\\";
+                case 0xDD: return "]";
+                case 0xDE: return "'";
+                // 浏览器 / 多媒体键
+                case 0xA6: return "BrowserBack";
+                case 0xA7: return "BrowserForward";
+                case 0xA8: return "BrowserRefresh";
+                case 0xA9: return "BrowserStop";
+                case 0xAA: return "BrowserSearch";
+                case 0xAB: return "BrowserFavorites";
+                case 0xAC: return "BrowserHome";
+                case 0xAD: return "VolumeMute";
+                case 0xAE: return "VolumeDown";
+                case 0xAF: return "VolumeUp";
+                case 0xB0: return "MediaNext";
+                case 0xB1: return "MediaPrev";
+                case 0xB2: return "MediaStop";
+                case 0xB3: return "MediaPlayPause";
+                case 0xB4: return "LaunchMail";
+                case 0xB5: return "LaunchMedia";
+                case 0xB6: return "LaunchApp1";
+                case 0xB7: return "LaunchApp2";
+                // 输入法键
+                case 0x19: return "IME:Hanja";
+                case 0x1C: return "IME:Final";
+                case 0x1D: return "IME:Convert";
+                case 0x1E: return "IME:NonConvert";
+                case 0x1F: return "IME:Accept";
+                case 0x29: return "IME:ModeChange";
+                case 0x2A: return "IME:Print";
+                case 0x2B: return "IME:Execute";
+                case 0xE5: return "IME:ProcessKey";
+                default: return "其他键(0x" + vk.ToString("X2") + ")";
             }
         }
 
@@ -941,7 +1098,7 @@ namespace USBAutoCopy
             sb.AppendLine($"来源设备     : {session.DriveLetter} ({session.UsbName})");
             sb.AppendLine($"所在课件文件夹: {session.FolderName}");
             sb.AppendLine($"存储状态     : {(session.IsLocalCache ? "本地暂存（NAS 离线，网络恢复后随课件同步）" : "春晖 NAS 目标目录")}");
-            sb.AppendLine("格式说明     : [时间] [活动窗口标题] 按键内容；特殊键以方括号标签表示");
+            sb.AppendLine("格式说明     : [时间] [活动窗口标题] 按键内容；打字直接记字符，特殊键与快捷键以方括号标注（如 [Enter] [左Ctrl] [Ctrl+C]）");
             sb.AppendLine("────────────────────────────────────────────────────────────");
             return sb.ToString();
         }
